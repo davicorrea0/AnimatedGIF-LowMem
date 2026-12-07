@@ -43,19 +43,7 @@ int AnimatedGIF::open(uint8_t *pData, int iDataSize, GIF_DRAW_CALLBACK *pfnDraw)
 #ifdef ARDUINO
 int AnimatedGIF::openFLASH(uint8_t *pData, int iDataSize, GIF_DRAW_CALLBACK *pfnDraw)
 {
-    if (!pData || iDataSize <= 0) {
-        _gif.iError = GIF_INVALID_PARAMETER;
-        return 0;
-    }
-    _gif.iError = GIF_SUCCESS;
-    _gif.pfnRead = readFLASH;
-    _gif.pfnSeek = seekMem;
-    _gif.pfnDraw = pfnDraw;
-    _gif.pfnOpen = NULL;
-    _gif.pfnClose = NULL;
-    _gif.GIFFile.iSize = iDataSize;
-    _gif.GIFFile.pData = pData;
-    return GIFInit(&_gif);
+    return GIFOpenMem(&_gif, pData, iDataSize, readFLASH, pfnDraw);
 } /* openFLASH() */
 #endif
 void AnimatedGIF::mergeTransparent(uint8_t *pSrc, uint8_t *pDst, uint8_t ucTrans, int iLen) 
@@ -190,69 +178,10 @@ int AnimatedGIF::freeFrameBuf(GIF_FREE_CALLBACK *pfnFree)
     }
     return GIF_INVALID_PARAMETER;
 } /* freeFrameBuf() */
-//
-// Return a pointer to the frame buffer (if it was allocated)
-//
-uint8_t * AnimatedGIF::getFrameBuf()
-{
-    return _gif.pFrameBuffer;
-} /* getFrameBuf() */
-
-//
-// Return a pointer to the Turbo buffer (if it was allocated)
-//
-uint8_t * AnimatedGIF::getTurboBuf()
-{
-#if GIF_DISABLE_TURBO
-    return NULL;
-#else
-    return _gif.pTurboBuffer;
-#endif
-} /* getTurboBuf() */
-
-int AnimatedGIF::getCanvasWidth()
-{
-    return _gif.iCanvasWidth;
-} /* getCanvasWidth() */
-
-int AnimatedGIF::getFrameWidth()
-{
-    return _gif.iWidth;
-}
-int AnimatedGIF::getFrameHeight()
-{
-    return _gif.iHeight;
-}
-
-int AnimatedGIF::getFrameXOff()
-{
-    return _gif.iX;
-} /* AnimatedGIF() */
-
-int AnimatedGIF::getFrameYOff()
-{
-    return _gif.iY;
-}
-
-int AnimatedGIF::getCanvasHeight()
-{
-    return _gif.iCanvasHeight;
-} /* getCanvasHeight() */
-
-int AnimatedGIF::getLoopCount()
-{
-    return _gif.iRepeatCount;
-} /* getLoopCount() */
-
 int AnimatedGIF::getInfo(GIFINFO *pInfo)
 {
    return GIF_getInfo(&_gif, pInfo);
 } /* getInfo() */
-
-int AnimatedGIF::getLastError()
-{
-    return _gif.iError;
-} /* getLastError() */
 #ifdef __LINUX__
 int AnimatedGIF::open(const char *szFilename, GIF_DRAW_CALLBACK *pfnDraw)
 {

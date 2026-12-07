@@ -209,7 +209,6 @@ enum {
 #define PIXEL_LAST (1<<MAX_CODE_SIZE)
 #define LINK_UNUSED 5911 // 0x1717 to use memset
 #define LINK_END 5912
-#define MAX_HASH 5003
 // expanded LZW buffer for Turbo mode
 #define LZW_BUF_SIZE_TURBO (LZW_BUF_SIZE + (2<<MAX_CODE_SIZE) + (PIXEL_LAST*2) + MAX_WIDTH)
 #define LZW_HIGHWATER_TURBO ((LZW_BUF_SIZE_TURBO * 14) / 16)
@@ -318,7 +317,6 @@ typedef void (GIF_CLOSE_CALLBACK)(void *pHandle);
 typedef void * (GIF_ALLOC_CALLBACK)(uint32_t iSize);
 typedef void (GIF_FREE_CALLBACK)(void *buffer);
 typedef struct gif_lzw_state_tag {
-    uint32_t ulBits;
     uint16_t oldcode;
     uint16_t nextcode;
     uint16_t nextlim;
@@ -456,11 +454,11 @@ class AnimatedGIF
     int decodeLines(int iMaxLines, int *delayMilliseconds = NULL);
     bool frameComplete() const;
 #endif
-    int getCanvasWidth();
-    int getFrameWidth();
-    int getFrameHeight();
-    int getFrameXOff();
-    int getFrameYOff();
+    int getCanvasWidth() { return _gif.iCanvasWidth; }
+    int getFrameWidth() { return _gif.iWidth; }
+    int getFrameHeight() { return _gif.iHeight; }
+    int getFrameXOff() { return _gif.iX; }
+    int getFrameYOff() { return _gif.iY; }
     int allocTurboBuf(GIF_ALLOC_CALLBACK *pfnAlloc = nullptr);
     int allocFrameBuf(GIF_ALLOC_CALLBACK *pfnAlloc = nullptr);
     void setTurboBuf(void *pTurboBuffer);
@@ -468,12 +466,18 @@ class AnimatedGIF
     int setDrawType(int iType);
     int freeFrameBuf(GIF_FREE_CALLBACK *pfnFree);
     int freeTurboBuf(GIF_FREE_CALLBACK *pfnFree);
-    uint8_t *getFrameBuf();
-    uint8_t *getTurboBuf();
-    int getCanvasHeight();
-    int getLoopCount();
+    uint8_t *getFrameBuf() { return _gif.pFrameBuffer; }
+    uint8_t *getTurboBuf() {
+#if GIF_DISABLE_TURBO
+        return NULL;
+#else
+        return _gif.pTurboBuffer;
+#endif
+    }
+    int getCanvasHeight() { return _gif.iCanvasHeight; }
+    int getLoopCount() { return _gif.iRepeatCount; }
     int getInfo(GIFINFO *pInfo);
-    int getLastError();
+    int getLastError() { return _gif.iError; }
     int getComment(char *destBuffer);
     void mergeTransparent(uint8_t *pSrc, uint8_t *pDst, uint8_t ucTrans, int iLen);
     void cookPixels(uint8_t *pSrc, uint8_t *pDst, int iTrans, int iLen, uint32_t *pPalette, uint16_t *pRGB565);

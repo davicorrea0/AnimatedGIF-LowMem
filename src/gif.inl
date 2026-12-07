@@ -137,21 +137,21 @@ static int GIFWorkBegin(GIFIMAGE *g)
 static inline int GIFWorkBegin(GIFIMAGE *g) { (void)g; return 1; }
 static inline void GIFWorkEnd(GIFIMAGE *g) { (void)g; }
 #endif // GIF_TRANSIENT_WORK
-#if defined( PICO_BUILD ) || defined( __LINUX__ ) || defined( __MCUXPRESSO )
+#if defined(__LINUX__) || defined(__MCUXPRESSO)
 static int32_t readFile(GIFFILE *pFile, uint8_t *pBuf, int32_t iLen);
 static int32_t seekFile(GIFFILE *pFile, int32_t iPosition);
 static void closeFile(void *handle);
+#endif
 
-
-// C API
-int GIF_openRAM(GIFIMAGE *pGIF, uint8_t *pData, int iDataSize, GIF_DRAW_CALLBACK *pfnDraw)
+static int GIFOpenMem(GIFIMAGE *pGIF, uint8_t *pData, int iDataSize,
+                      GIF_READ_CALLBACK *pfnRead, GIF_DRAW_CALLBACK *pfnDraw)
 {
     if (!pGIF || !pData || iDataSize <= 0) {
         if (pGIF) pGIF->iError = GIF_INVALID_PARAMETER;
         return 0;
     }
     pGIF->iError = GIF_SUCCESS;
-    pGIF->pfnRead = readMem;
+    pGIF->pfnRead = pfnRead;
     pGIF->pfnSeek = seekMem;
     pGIF->pfnDraw = pfnDraw;
     pGIF->pfnOpen = NULL;
@@ -159,6 +159,11 @@ int GIF_openRAM(GIFIMAGE *pGIF, uint8_t *pData, int iDataSize, GIF_DRAW_CALLBACK
     pGIF->GIFFile.iSize = iDataSize;
     pGIF->GIFFile.pData = pData;
     return GIFInit(pGIF);
+} /* GIFOpenMem() */
+
+int GIF_openRAM(GIFIMAGE *pGIF, uint8_t *pData, int iDataSize, GIF_DRAW_CALLBACK *pfnDraw)
+{
+    return GIFOpenMem(pGIF, pData, iDataSize, readMem, pfnDraw);
 } /* GIF_openRAM() */
 
 #ifdef __LINUX__
@@ -311,8 +316,6 @@ int GIF_getLastError(GIFIMAGE *pGIF)
 {
     return pGIF->iError;
 } /* GIF_getLastError() */
-
-#endif // !__cplusplus
 //
 // Helper functions for memory based images
 //
@@ -330,7 +333,7 @@ static int32_t readMem(GIFFILE *pFile, uint8_t *pBuf, int32_t iLen)
     return iBytesRead;
 } /* readMem() */
 
-#ifndef __LINUX__
+#ifdef ARDUINO
 static int32_t readFLASH(GIFFILE *pFile, uint8_t *pBuf, int32_t iLen)
 {
     int32_t iBytesRead;
@@ -344,7 +347,7 @@ static int32_t readFLASH(GIFFILE *pFile, uint8_t *pBuf, int32_t iLen)
     pFile->iPos += iBytesRead;
     return iBytesRead;
 } /* readFLASH() */
-#endif // __LINUX__
+#endif // ARDUINO
 
 static int32_t seekMem(GIFFILE *pFile, int32_t iPosition)
 {
@@ -775,6 +778,23 @@ static inline uint32_t GIFReadU32(const uint8_t *p)
     memcpy(&v, p, sizeof(v));
     return v;
 }
+static inline BIGUINT GIFReadBig(const uint8_t *p)
+{
+    BIGUINT v;
+    memcpy(&v, p, sizeof(v));
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+#if REGISTER_WIDTH == 64
+    v = ((v & 0x00000000000000FFULL) << 56) | ((v & 0x000000000000FF00ULL) << 40) |
+        ((v & 0x0000000000FF0000ULL) << 24) | ((v & 0x00000000FF000000ULL) << 8) |
+        ((v & 0x000000FF00000000ULL) >> 8)  | ((v & 0x0000FF0000000000ULL) >> 24) |
+        ((v & 0x00FF000000000000ULL) >> 40) | ((v & 0xFF00000000000000ULL) >> 56);
+#else
+    v = ((v & 0x000000FFUL) << 24) | ((v & 0x0000FF00UL) << 8) |
+        ((v & 0x00FF0000UL) >> 8)  | ((v & 0xFF000000UL) >> 24);
+#endif
+#endif
+    return v;
+}
 static inline void GIFWriteU32(uint8_t *p, uint32_t v)
 {
     memcpy(p, &v, sizeof(v));
@@ -797,164 +817,83 @@ static void DrawCooked(GIFIMAGE *pPage, GIFDRAW *pDraw, void *pDest)
 {
     uint8_t c, *s, *d8, *pEnd;
     uint8_t *pActivePalette;
-    
+    int hasTrans = pDraw->ucHasTransparency;
+    int disp2 = hasTrans && (pDraw->ucDisposalMethod == 2);
+    uint8_t trans = pDraw->ucTransparent;
+    uint8_t bg = pDraw->ucBackground;
+
     pActivePalette = (pPage->bUseLocalPalette) ? (uint8_t *)pPage->pLocalPalette : (uint8_t *)pPage->pPalette;
     // d8 points to the line in the full sized canvas where the new opaque pixels will be merged
     d8 = &pPage->pFrameBuffer[pDraw->iX + (pDraw->iY + pDraw->y) * pPage->iCanvasWidth];
     s = pDraw->pPixels; // s points to the newly decoded pixels of this line of the current frame
     pEnd = s + pDraw->iWidth; // faster way to loop over the source pixels - eliminates a counter variable
-    
+
 #if !GIF_RGB565_ONLY
     if (pPage->ucPaletteType == GIF_PALETTE_1BPP || pPage->ucPaletteType == GIF_PALETTE_1BPP_OLED) { // 1-bit mono
-        uint8_t *d = NULL;
         uint8_t *pPal = pActivePalette;
-        uint8_t uc, ucMask;
-        int iPitch = 0;
-         if (pPage->ucPaletteType == GIF_PALETTE_1BPP) { // horizontal pixels
-             d = pPage->pFrameBuffer;
-             iPitch = (pPage->iCanvasWidth+7)/8;
-             d += (pPage->iCanvasWidth * pPage->iCanvasHeight);
-             d += pDraw->iX/8; // starting column
-             d += (pDraw->iY + pDraw->y) * iPitch;
-             // Apply the new pixels to the main image and generate 1-bpp output
-             if (pDraw->ucHasTransparency) { // if transparency used
-                 uint8_t ucTransparent = pDraw->ucTransparent;
-                 if (pDraw->ucDisposalMethod == 2) {
-                     // Make an attempt to do disposal method 2 (restore to background color)
-                     // even though we can't touch pixels outside of the current frame size.
-                     // (the previous frame may be larger or in a different position)
-                     uint8_t u8BG = pPal[pDraw->ucBackground];
-                     if (u8BG == 1) u8BG = 0xff; // set all bits to use mask
-                     uc = *d; ucMask = (0x80 >> (pDraw->iX & 7));;
-                     while (s < pEnd) {
-                         c = *s++;
-                         if (c != ucTransparent) {
-                             if (pPal[c])
-                                 uc |= ucMask;
-                             else
-                                 uc &= ~ucMask;
-                             *d8++ = c;
-                         } else {
-                             uc |= (u8BG & ucMask); // transparent pixel is restored to background color
-                             *d8++ = pDraw->ucBackground;
-                         }
-                         ucMask >>= 1;
-                         if (ucMask == 0) { // write the completed byte
-                             *d++ = uc;
-                             uc = *d;
-                             ucMask = 0x80;
-                         }
-                     }
-                     *d = uc; // write last partial byte
-                 } else { // no disposal, just write non-transparent pixels
-                     uc = *d; ucMask = (0x80 >> (pDraw->iX & 7));
-                     while (s < pEnd) {
-                         c = *s++;
-                         if (c != ucTransparent) {
-                             if (pPal[c])
-                                 uc |= ucMask;
-                             else
-                                 uc &= ~ucMask;
-                             *d8 = c;
-                         }
-                         d8++;
-                         ucMask >>= 1;
-                         if (ucMask == 0) {
-                             *d++ = uc;
-                             uc = *d;
-                             ucMask = 0x80;
-                         }
-                     }
-                     *d = uc;
-                 }
-             } else { // convert everything as opaque
-                 uc = *d; ucMask = (0x80 >> (pDraw->iX & 7)); // left pixel is MSB
-                 while (s < pEnd) {
-                     c = *d8++ = *s++; // just write the new opaque pixels over the old
-                     if (pPal[c]) // if non-zero, set white pixel
-                        uc |= ucMask;
-                     else
-                        uc &= ~ucMask;
-                     ucMask >>= 1;
-                     if (ucMask == 0) { // time to write the current byte
-                        *d++ = uc;
-                        uc = *d;
-                        ucMask = 0x80;
-                     }
-                 }
-                 *d = uc;
-             }
-         } else { // vertical pixels
-             d = pPage->pFrameBuffer;
-             d += (pPage->iCanvasWidth * pPage->iCanvasHeight);
-             d += pDraw->iX; // starting column
-             d += ((pDraw->iY + pDraw->y)>>3) * pPage->iCanvasWidth;
-             ucMask = 1 << ((pDraw->iY + pDraw->y) & 7);
-             // Apply the new pixels to the main image and generate 1-bpp output
-             if (pDraw->ucHasTransparency) { // if transparency used
-                 uint8_t ucTransparent = pDraw->ucTransparent;
-                 if (pDraw->ucDisposalMethod == 2) {
-                     // Make an attempt to do disposal method 2 (restore to background color)
-                     // even though we can't touch pixels outside of the current frame size.
-                     // (the previous frame may be larger or in a different position)
-                     uint8_t u8BG = pPal[pDraw->ucBackground];
-                     u8BG *= ucMask; // set the right bit
-                     while (s < pEnd) {
-                         c = *s++;
-                         uc = *d & ~ucMask; // clear old pixel
-                         if (c != ucTransparent) {
-                             uc |= (pPal[c] * ucMask);
-                             *d8++ = c;
-                         } else {
-                             uc |= u8BG; // transparent pixel is restored to background color
-                             *d8++ = pDraw->ucBackground;
-                         }
-                         *d++ = uc; // write back the updated pixel
-                     }
-                 } else { // no disposal, just write non-transparent pixels
-                     while (s < pEnd) {
-                         c = *s++;
-                         uc = *d & ~ucMask;
-                         if (c != ucTransparent) {
-                             *d = uc | (pPal[c] * ucMask);
-                             *d8 = c;
-                         }
-                         d++;
-                         d8++;
-                     }
-                 }
-             } else { // convert everything as opaque
-                 while (s < pEnd) {
-                     c = *d8++ = *s++; // just write the new opaque pixels over the old
-                     uc = *d & ~ucMask;
-                     *d++ = uc | (pPal[c] * ucMask);
-                 }
-             }
-         }
+        if (pPage->ucPaletteType == GIF_PALETTE_1BPP) { // horizontal pixels
+            uint8_t *d = pPage->pFrameBuffer + (pPage->iCanvasWidth * pPage->iCanvasHeight)
+                + (pDraw->iX / 8) + ((pDraw->iY + pDraw->y) * ((pPage->iCanvasWidth + 7) / 8));
+            uint8_t uc = *d;
+            uint8_t ucMask = (uint8_t)(0x80 >> (pDraw->iX & 7));
+            while (s < pEnd) {
+                c = *s++;
+                if (!hasTrans || c != trans) {
+                    *d8 = c;
+                    if (pPal[c]) uc |= ucMask; else uc &= ~ucMask;
+                } else if (disp2) {
+                    *d8 = bg;
+                    if (pPal[bg]) uc |= ucMask; else uc &= ~ucMask;
+                }
+                d8++;
+                ucMask >>= 1;
+                if (ucMask == 0) {
+                    *d++ = uc;
+                    if (s < pEnd) uc = *d;
+                    ucMask = 0x80;
+                }
+            }
+            if (ucMask != 0x80) *d = uc;
+        } else { // vertical pixels
+            uint8_t *d = pPage->pFrameBuffer + (pPage->iCanvasWidth * pPage->iCanvasHeight)
+                + pDraw->iX + (((pDraw->iY + pDraw->y) >> 3) * pPage->iCanvasWidth);
+            uint8_t ucMask = (uint8_t)(1 << ((pDraw->iY + pDraw->y) & 7));
+            while (s < pEnd) {
+                c = *s++;
+                if (!hasTrans || c != trans) {
+                    *d8 = c;
+                    *d = (uint8_t)((*d & ~ucMask) | (pPal[c] * ucMask));
+                } else if (disp2) {
+                    *d8 = bg;
+                    *d = (uint8_t)((*d & ~ucMask) | (pPal[bg] * ucMask));
+                }
+                d++;
+                d8++;
+            }
+        }
     } else
 #endif
     if (pPage->ucPaletteType == GIF_PALETTE_RGB565_LE || pPage->ucPaletteType == GIF_PALETTE_RGB565_BE) {
         uint8_t *d = (uint8_t *)pDest;
         uint16_t *pPal = (uint16_t *)pActivePalette;
-        if (pDraw->ucHasTransparency) {
-            uint8_t ucTransparent = pDraw->ucTransparent;
-            if (pDraw->ucDisposalMethod == 2) {
-                uint16_t u16BG = pPal[pDraw->ucBackground];
+        if (hasTrans) {
+            if (disp2) {
+                uint16_t u16BG = pPal[bg];
                 while (s < pEnd) {
                     c = *s++;
-                    if (c != ucTransparent) {
+                    if (c != trans) {
                         GIFWriteU16(d, pPal[c]);
                         *d8++ = c;
                     } else {
                         GIFWriteU16(d, u16BG);
-                        *d8++ = pDraw->ucBackground;
+                        *d8++ = bg;
                     }
                     d += 2;
                 }
             } else {
                 while (s < pEnd) {
                     c = *s++;
-                    if (c != ucTransparent) {
+                    if (c != trans) {
                         GIFWriteU16(d, pPal[c]);
                         *d8 = c;
                     }
@@ -972,100 +911,24 @@ static void DrawCooked(GIFIMAGE *pPage, GIFDRAW *pDraw, void *pDest)
     }
 #if !GIF_RGB565_ONLY
     else { // 24bpp or 32bpp
-        uint8_t pixel, *d, *pPal;
-        int x;
-        d = (uint8_t *)pDest;
-        pPal = pActivePalette;
-        if (pDraw->ucHasTransparency) {
-            uint8_t ucTransparent = pDraw->ucTransparent;
-            if (pDraw->ucDisposalMethod == 2) {
-                // Make an attempt to do disposal method 2 (restore to background color)
-                // even though we can't touch pixels outside of the current frame size.
-                // (the previous frame may be larger or in a different position)
-                uint8_t * bg = &pPal[pDraw->ucBackground * 3];
-                if (pDraw->ucPaletteType == GIF_PALETTE_RGB888) {
-                while (s < pEnd) {
-                    pixel = *s++;
-                    if (pixel != ucTransparent) {
-                        *d8++ = pixel;
-                        d[0] = pPal[(pixel * 3) + 0];
-                        d[1] = pPal[(pixel * 3) + 1];
-                        d[2] = pPal[(pixel * 3) + 2];
-                        d += 3;
-                    } else {
-                        *d8++ = pDraw->ucBackground;
-                        d[0] = bg[0];
-                        d[1] = bg[1];
-                        d[2] = bg[2];
-                        d += 3;
-                    }
-                } // while
-                } else { // must be RGB8888
-                while (s < pEnd) {
-                    pixel = *s++;
-                    if (pixel != ucTransparent) {
-                        *d8++ = pixel;
-                        d[0] = pPal[(pixel * 3) + 0];
-                        d[1] = pPal[(pixel * 3) + 1];
-                        d[2] = pPal[(pixel * 3) + 2];
-                        d[3] = 0xff;
-                        d += 4;
-                    } else {
-                        *d8++ = pDraw->ucBackground;
-                        d[0] = bg[0];
-                        d[1] = bg[1];
-                        d[2] = bg[2];
-                        d[3] = 0xff;
-                        d += 4;
-                    }
-                } // while
-                }
-            } else { // no disposal, just write non-transparent pixels
-                if (pPage->ucPaletteType == GIF_PALETTE_RGB888) {
-                    for (x=0; x<pPage->iWidth; x++) {
-                        pixel = *s++;
-                        if (pixel != ucTransparent) {
-                            *d8 = pixel;
-                            d[0] = pPal[(pixel * 3) + 0]; // convert to RGB888 pixels
-                            d[1] = pPal[(pixel * 3) + 1];
-                            d[2] = pPal[(pixel * 3) + 2];
-                        }
-                        d8++;
-                        d += 3;
-                    }
-                } else { // must be RGBA32
-                    for (x=0; x<pPage->iWidth; x++) {
-                        pixel = *s++;
-                        if (pixel != ucTransparent) {
-                            *d8 = pixel;
-                            d[0] = pPal[(pixel * 3) + 0]; // convert to RGB8888 pixels
-                            d[1] = pPal[(pixel * 3) + 1];
-                            d[2] = pPal[(pixel * 3) + 2];
-                            d[3] = 0xff;
-                        }
-                        d8++;
-                        d += 4;
-                    }
-                }
+        int is32 = (pPage->ucPaletteType != GIF_PALETTE_RGB888);
+        int step = is32 ? 4 : 3;
+        uint8_t *d = (uint8_t *)pDest;
+        uint8_t *pPal = pActivePalette;
+        while (s < pEnd) {
+            c = *s++;
+            if (!hasTrans || c != trans || disp2) {
+                uint8_t out = (hasTrans && c == trans) ? bg : c;
+                const uint8_t *rgb = &pPal[(int)out * 3];
+                *d8 = out;
+                d[0] = rgb[0];
+                d[1] = rgb[1];
+                d[2] = rgb[2];
+                if (is32) d[3] = 0xff;
             }
-        } else { // no transparency
-            if (pPage->ucPaletteType == GIF_PALETTE_RGB888) {
-                for (x=0; x<pPage->iWidth; x++) {
-                    pixel = *d8++ = *s++;
-                    *d++ = pPal[(pixel * 3) + 0]; // convert to RGB888 pixels
-                    *d++ = pPal[(pixel * 3) + 1];
-                    *d++ = pPal[(pixel * 3) + 2];
-                }
-            } else { // must be RGBA32
-                for (x=0; x<pPage->iWidth; x++) {
-                    pixel = *d8++ = *s++;
-                    *d++ = pPal[(pixel * 3) + 0]; // convert to RGB8888 pixels
-                    *d++ = pPal[(pixel * 3) + 1];
-                    *d++ = pPal[(pixel * 3) + 2];
-                    *d++ = 0xff;
-                }
-            }
-        } // opaque
+            d8++;
+            d += step;
+        }
     }
 #endif
 } /* DrawCooked() */
@@ -1543,8 +1406,10 @@ static inline void GIFSetPrefix(GIFIMAGE *g, unsigned int code, uint16_t val) { 
 #define GIF_LOAD_PREFIX(curVal) ((unsigned int)giftabs[(curVal)])
 #endif
 
+#if FILE_BUF_SIZE < (1 << MAX_CODE_SIZE)
 //
 // Chunked emission fallback when an LZW chain exceeds FILE_BUF_SIZE (preserves full 12-bit support)
+// Returns 0 on success (more lines remain), 1 if frame complete (iYCount == 0), -1 on decode error.
 //
 static int GIFEmitChainChunked(GIFIMAGE *pPage, unsigned int walkCode, unsigned int cur,
                                unsigned int cc, unsigned int nextcode, int alreadyPopped,
@@ -1568,15 +1433,15 @@ static int GIFEmitChainChunked(GIFIMAGE *pPage, unsigned int walkCode, unsigned 
 
     while (cur >= cc) {
         unsigned int link;
-        if (cur >= nextcode || cur <= (cc + 1U) || totalWalkLen >= (1 << MAX_CODE_SIZE)) {
+        if (cur >= nextcode || totalWalkLen >= (1 << MAX_CODE_SIZE)) {
             pPage->iError = GIF_DECODE_ERROR;
-            return 1;
+            return -1;
         }
         totalWalkLen++;
         link = GIF_LOAD_PREFIX(cur);
         if (link >= cur) {
             pPage->iError = GIF_DECODE_ERROR;
-            return 1;
+            return -1;
         }
         cur = link;
     }
@@ -1608,15 +1473,17 @@ static int GIFEmitChainChunked(GIFIMAGE *pPage, unsigned int walkCode, unsigned 
     if (isKwKwK) {
         GIFEmitPixels(pPage, &firstChar, 1);
     }
-    return 0;
+    return (pPage->iYCount == 0) ? 1 : 0;
 } /* GIFEmitChainChunked() */
+#endif // FILE_BUF_SIZE < (1 << MAX_CODE_SIZE)
 
 //
 // GIFExpandAndEmit: unified dictionary expansion across all GIF_DICT_MODE (0, 12, 16).
-// Fast-paths single-pixel root codes directly into the line buffer; spills longer chains to ucFileBuf.
+// Returns 0 on success (more lines remain), 1 if frame complete (iYCount == 0), -1 on decode error.
+// Fast-paths single-pixel root codes and same-scanline copies directly into the line buffer.
 //
-static int GIFExpandAndEmit(GIFIMAGE *pPage, unsigned int walkCode, int isKwKwK,
-                            unsigned int cc, unsigned int nextcode, uint8_t *pFirstChar)
+static inline int GIFExpandAndEmit(GIFIMAGE *pPage, unsigned int walkCode, int isKwKwK,
+                                   unsigned int cc, unsigned int nextcode, uint8_t *pFirstChar)
 {
     unsigned int cur = walkCode;
     uint8_t *pEnd, *s;
@@ -1633,48 +1500,49 @@ static int GIFExpandAndEmit(GIFIMAGE *pPage, unsigned int walkCode, int isKwKwK,
 #endif
     uint8_t firstChar;
     int iPixCount;
+    int iXCount;
 
     if (cur >= nextcode) {
         pPage->iError = GIF_DECODE_ERROR;
-        return 1;
+        return -1;
     }
     if (cur < cc && !isKwKwK) {
         uint8_t px = (uint8_t)cur;
-        int iXCount = pPage->iXCount;
+        iXCount = pPage->iXCount;
         if (pFirstChar) *pFirstChar = px;
         if (iXCount > 1) {
             pPage->pLineBufAligned[pPage->iWidth - iXCount] = px;
             pPage->iXCount = (uint16_t)(iXCount - 1);
-        } else {
-            GIFEmitPixels(pPage, &px, 1);
+            return 0;
         }
-        return 0;
+        GIFEmitPixels(pPage, &px, 1);
+        return (pPage->iYCount == 0) ? 1 : 0;
     }
 
     pEnd = pPage->ucFileBuf;
     s = pEnd + FILE_BUF_SIZE - (isKwKwK ? 1 : 0);
     while (cur >= cc) {
         unsigned int link;
-        if (cur <= (cc + 1U)) {
-            pPage->iError = GIF_DECODE_ERROR;
-            return 1;
-        }
+#if FILE_BUF_SIZE < (1 << MAX_CODE_SIZE)
         if (s == pEnd) {
             return GIFEmitChainChunked(pPage, walkCode, cur, cc, nextcode,
                                        FILE_BUF_SIZE - (isKwKwK ? 1 : 0), isKwKwK, pFirstChar);
         }
+#endif
         *(--s) = gifpels[cur];
         link = GIF_LOAD_PREFIX(cur);
         if (link >= cur) {
             pPage->iError = GIF_DECODE_ERROR;
-            return 1;
+            return -1;
         }
         cur = link;
     }
+#if FILE_BUF_SIZE < (1 << MAX_CODE_SIZE)
     if (s == pEnd) {
         return GIFEmitChainChunked(pPage, walkCode, cur, cc, nextcode,
                                    FILE_BUF_SIZE - (isKwKwK ? 1 : 0), isKwKwK, pFirstChar);
     }
+#endif
     firstChar = (uint8_t)cur;
     *(--s) = firstChar;
     if (isKwKwK) {
@@ -1682,8 +1550,20 @@ static int GIFExpandAndEmit(GIFIMAGE *pPage, unsigned int walkCode, int isKwKwK,
     }
     if (pFirstChar) *pFirstChar = firstChar;
     iPixCount = (int)(intptr_t)(pEnd + FILE_BUF_SIZE - s);
+    iXCount = pPage->iXCount;
+    if (iXCount > iPixCount) {
+        uint8_t *dst = pPage->pLineBufAligned + (pPage->iWidth - iXCount);
+        if (iPixCount <= 8) {
+            int k;
+            for (k = 0; k < iPixCount; k++) dst[k] = s[k];
+        } else {
+            memcpy(dst, s, (size_t)iPixCount);
+        }
+        pPage->iXCount = (uint16_t)(iXCount - iPixCount);
+        return 0;
+    }
     GIFEmitPixels(pPage, s, iPixCount);
-    return 0;
+    return (pPage->iYCount == 0) ? 1 : 0;
 } /* GIFExpandAndEmit() */
 #undef GIF_LOAD_PREFIX
 
@@ -1726,7 +1606,6 @@ static void GIFLZWInitState(GIFIMAGE *pImage, GIFLZWState *st)
     st->nextlim = (uint16_t)(1U << st->codesize);
     st->sMask = (uint16_t)(st->nextlim - 1U);
     st->nextcode = (uint16_t)(st->cc + 2U);
-    st->ulBits = 0;
     st->ucBitCount = 0;
     st->oldcode = 0;
     st->firstChar = 0;
@@ -1820,7 +1699,7 @@ static inline int GIFLZWRun(GIFIMAGE *pImage, GIFLZWState *st, int bBounded,
     uint16_t startYCount = pImage->iYCount;
     uint16_t prevY = startYCount;
     int codesRun = 0;
-    uint32_t ulBits = st->ulBits;
+    BIGUINT ulBits = 0;
     uint16_t oldcode = st->oldcode;
     uint16_t nextcode = st->nextcode;
     uint16_t nextlim = st->nextlim;
@@ -1828,33 +1707,47 @@ static inline int GIFLZWRun(GIFIMAGE *pImage, GIFLZWState *st, int bBounded,
     uint16_t cc = st->cc;
     uint16_t eoi = st->eoi;
     uint8_t codesize = st->codesize;
-    uint8_t ucBitCount = st->ucBitCount;
     uint8_t firstChar = st->firstChar;
     uint8_t *pLZW = pImage->ucLZW;
-    int lzwOff = pImage->iLZWOff;
-    int lzwSize = pImage->iLZWSize;
+    uint8_t *p = pLZW + pImage->iLZWOff;
+    uint8_t *pEnd = pLZW + pImage->iLZWSize;
+    int bitnum = (int)st->ucBitCount;
+    int bitLim = 0;
     uint16_t code;
     uint8_t exitState;
     int retVal;
 
 #define READ_CODE_LOCAL(outVar) do { \
-    while (ucBitCount < codesize) { \
-        if (lzwOff >= lzwSize) { \
-            pImage->iLZWOff = lzwOff; \
-            if (pImage->bEndOfFrame || !GIFGetMoreData(pImage) || pImage->iLZWOff >= pImage->iLZWSize) { \
-                pImage->iError = GIF_EARLY_EOF; \
-                lzwOff = pImage->iLZWOff; \
+    if (bitnum + (int)codesize > bitLim) { \
+        p += (bitnum >> 3); \
+        bitnum &= 7; \
+        if ((int)(pEnd - p) < (int)sizeof(BIGUINT) && !pImage->bEndOfFrame) { \
+            pImage->iLZWOff = (int)(p - pLZW); \
+            if (!GIFGetMoreData(pImage)) { \
+                p = pLZW + pImage->iLZWOff; \
                 goto err_out; \
             } \
-            lzwOff = pImage->iLZWOff; \
-            lzwSize = pImage->iLZWSize; \
+            p = pLZW + pImage->iLZWOff; \
+            pEnd = pLZW + pImage->iLZWSize; \
         } \
-        ulBits |= (uint32_t)pLZW[lzwOff++] << ucBitCount; \
-        ucBitCount = (uint8_t)(ucBitCount + 8); \
+        if ((int)(pEnd - p) >= (int)sizeof(BIGUINT)) { \
+            ulBits = GIFReadBig(p); \
+            bitLim = REGISTER_WIDTH; \
+        } else { \
+            int rem = (int)(pEnd - p); \
+            uint8_t tail[sizeof(BIGUINT)]; \
+            if (rem * 8 < bitnum + (int)codesize) { \
+                pImage->iError = GIF_EARLY_EOF; \
+                goto err_out; \
+            } \
+            memset(tail, 0, sizeof(tail)); \
+            if (rem > 0) memcpy(tail, p, (size_t)rem); \
+            ulBits = GIFReadBig(tail); \
+            bitLim = rem * 8; \
+        } \
     } \
-    (outVar) = (uint16_t)(ulBits & sMask); \
-    ulBits >>= codesize; \
-    ucBitCount = (uint8_t)(ucBitCount - codesize); \
+    (outVar) = (uint16_t)((ulBits >> bitnum) & sMask); \
+    bitnum += (int)codesize; \
 } while (0)
 
     if (st->state == GIF_COOP_WAIT_FIRST) {
@@ -1881,8 +1774,8 @@ wait_first:
                 pImage->iXCount--;
             } else {
                 GIFEmitPixels(pImage, &firstChar, 1);
+                if (pImage->iYCount == 0) goto done_frame;
             }
-            if (pImage->iYCount == 0) goto done_frame;
             if (bBounded && GIFCoopYield(startYCount, pImage->iYCount, &prevY, &codesRun, u32StartUs, u32BudgetUs, iMaxLines, 1)) {
                 exitState = GIF_COOP_LOOP;
                 retVal = GIF_DECODE_MORE;
@@ -1917,35 +1810,37 @@ wait_first:
             pImage->iError = GIF_DECODE_ERROR;
             goto err_out;
         }
-#if GIF_DICT_MODE != 0
         {
+            int er;
+#if GIF_DICT_MODE != 0
             int isKwKwK = (code == nextcode);
-            if (GIFExpandAndEmit(pImage, isKwKwK ? oldcode : code, isKwKwK, cc, nextcode, &firstChar) != 0)
-                goto err_out;
+            er = GIFExpandAndEmit(pImage, isKwKwK ? oldcode : code, isKwKwK, cc, nextcode, &firstChar);
+            if (er < 0) goto err_out;
             if (nextcode < nextlim) {
                 GIFSetPrefix(pImage, nextcode, oldcode);
                 pImage->ucGIFPixels[nextcode] = firstChar;
             }
-        }
+            if (er > 0) goto done_frame;
 #else
-        if (nextcode < nextlim) {
-            pImage->usGIFTable[nextcode] = oldcode;
-            pImage->ucGIFPixels[PIXEL_FIRST + nextcode] = firstChar;
-            pImage->ucGIFPixels[PIXEL_LAST + nextcode] = firstChar = pImage->ucGIFPixels[PIXEL_FIRST + code];
-        }
+            if (nextcode < nextlim) {
+                pImage->usGIFTable[nextcode] = oldcode;
+                pImage->ucGIFPixels[PIXEL_FIRST + nextcode] = firstChar;
+                pImage->ucGIFPixels[PIXEL_LAST + nextcode] = firstChar = pImage->ucGIFPixels[PIXEL_FIRST + code];
+            }
 #endif
-        if (nextcode < (1U << MAX_CODE_SIZE)) nextcode++;
-        if (nextcode >= nextlim && codesize < MAX_CODE_SIZE) {
-            codesize++;
-            nextlim <<= 1;
-            sMask = (uint16_t)(nextlim - 1U);
-        }
+            if (nextcode < (1U << MAX_CODE_SIZE)) nextcode++;
+            if (nextcode >= nextlim && codesize < MAX_CODE_SIZE) {
+                codesize++;
+                nextlim <<= 1;
+                sMask = (uint16_t)(nextlim - 1U);
+            }
 #if GIF_DICT_MODE == 0
-        if (GIFExpandAndEmit(pImage, code, 0, cc, nextcode, NULL) != 0)
-            goto err_out;
+            er = GIFExpandAndEmit(pImage, code, 0, cc, nextcode, NULL);
+            if (er < 0) goto err_out;
+            if (er > 0) goto done_frame;
 #endif
+        }
         oldcode = code;
-        if (pImage->iYCount == 0) goto done_frame;
         if (bBounded && GIFCoopYield(startYCount, pImage->iYCount, &prevY, &codesRun, u32StartUs, u32BudgetUs, iMaxLines, 1)) {
             exitState = GIF_COOP_LOOP;
             retVal = GIF_DECODE_MORE;
@@ -1961,16 +1856,17 @@ err_out:
     exitState = GIF_COOP_ERROR;
     retVal = GIF_DECODE_ERR;
 save_out:
-    st->ulBits = ulBits;
+    p += (bitnum >> 3);
+    bitnum &= 7;
     st->oldcode = oldcode;
     st->nextcode = nextcode;
     st->nextlim = nextlim;
     st->sMask = sMask;
     st->codesize = codesize;
-    st->ucBitCount = ucBitCount;
+    st->ucBitCount = (uint8_t)bitnum;
     st->firstChar = firstChar;
     st->state = exitState;
-    pImage->iLZWOff = lzwOff;
+    pImage->iLZWOff = (int)(p - pLZW);
     return retVal;
 #undef READ_CODE_LOCAL
 } /* GIFLZWRun() */
@@ -2088,37 +1984,3 @@ int GIF_frameComplete(const GIFIMAGE *pGIF)
     return (pGIF->coop.state == GIF_COOP_FRAME_DONE || pGIF->coop.state == GIF_COOP_END) ? 1 : 0;
 } /* GIF_frameComplete() */
 #endif // GIF_ENABLE_COOPERATIVE
-
-void GIF_setDrawCallback(GIFIMAGE *pGIF, GIF_DRAW_CALLBACK *pfnDraw)
-{
-   pGIF->pfnDraw = pfnDraw;
-} /* GIF_setDrawCallback() */
-//
-// Scale 2 scanlines down by 50% with pixel averaging
-// writes new values over previous line
-// expects RGB565 little endian pixels as input
-//
-void GIF_scaleHalf(uint16_t *pCurrent, uint16_t *pPrev, int iWidth, int bBigEndian)
-{
-int x;
-uint16_t *d = pPrev;
-uint32_t gSum, rbSum, pix0,pix1,pix2,pix3;
-const uint32_t RBMask = 0xf81f, GMask = 0x7e0;
-
-   for (x=0; x<iWidth; x+=2)
-   {
-      pix0 = pCurrent[0]; pix1 = pCurrent[1];
-      pix2 = pPrev[0]; pix3 = pPrev[1];
-      pCurrent += 2; pPrev += 2;
-      gSum = (pix0 & GMask) + (pix1 & GMask) + (pix2 & GMask) + (pix3 & GMask);
-      gSum = ((gSum + 0x40) >> 2) & GMask; // for rounding towards 1
-      rbSum = (pix0 & RBMask) + (pix1 & RBMask) + (pix2 & RBMask) + (pix3 & RBMask);
-      rbSum = ((rbSum + 0x1002) >> 2) & RBMask;
-      if (bBigEndian)
-         *d++ = __builtin_bswap16((uint16_t)(gSum + rbSum));
-      else
-         *d++ = (uint16_t)(gSum + rbSum); // store finished pixel
-   } // for x
-} /* GIF_scaleHalf() */
-
-
