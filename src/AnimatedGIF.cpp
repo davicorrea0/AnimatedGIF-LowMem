@@ -26,14 +26,8 @@
 #include "AnimatedGIF.h"
 
 // Here is all of the actual code...
-#if defined(__has_include)
-#if __has_include("gif.inl")
-#include "gif.inl"
-#elif __has_include("gif_inl.h")
+#if defined(__has_include) && !__has_include("gif.inl") && __has_include("gif_inl.h")
 #include "gif_inl.h"
-#else
-#include "gif.inl"
-#endif
 #else
 #include "gif.inl"
 #endif
@@ -43,19 +37,7 @@
 //
 int AnimatedGIF::open(uint8_t *pData, int iDataSize, GIF_DRAW_CALLBACK *pfnDraw)
 {
-    if (!pData || iDataSize <= 0) {
-        _gif.iError = GIF_INVALID_PARAMETER;
-        return 0;
-    }
-    _gif.iError = GIF_SUCCESS;
-    _gif.pfnRead = readMem;
-    _gif.pfnSeek = seekMem;
-    _gif.pfnDraw = pfnDraw;
-    _gif.pfnOpen = NULL;
-    _gif.pfnClose = NULL;
-    _gif.GIFFile.iSize = iDataSize;
-    _gif.GIFFile.pData = pData;
-    return GIFInit(&_gif);
+    return GIF_openRAM(&_gif, pData, iDataSize, pfnDraw);
 } /* open() */
 
 #ifdef ARDUINO
@@ -300,63 +282,18 @@ int AnimatedGIF::open(const char *szFilename, GIF_OPEN_CALLBACK *pfnOpen, GIF_CL
 
 void AnimatedGIF::close()
 {
-    if (_gif.pfnClose) {
-        GIF_CLOSE_CALLBACK *fn = _gif.pfnClose;
-        void *handle = _gif.GIFFile.fHandle;
-        _gif.pfnClose = NULL;
-        _gif.GIFFile.fHandle = NULL;
-        (*fn)(handle);
-    }
-#if GIF_TRANSIENT_WORK
-    GIFWorkEnd(&_gif);
-#endif
-#if GIF_ENABLE_COOPERATIVE
-    _gif.ucCoopState = 0;
-#endif
+    GIF_close(&_gif);
 } /* close() */
 
 void AnimatedGIF::reset()
 {
-    _gif.iError = GIF_SUCCESS;
-#if GIF_ENABLE_COOPERATIVE
-    _gif.ucCoopState = 0;
-#endif
-#if GIF_TRANSIENT_WORK
-    GIFWorkEnd(&_gif);
-#endif
-    (*_gif.pfnSeek)(&_gif.GIFFile, 0);
+    GIF_reset(&_gif);
 } /* reset() */
 
 void AnimatedGIF::begin(unsigned char ucPaletteType)
 {
-#if !GIF_TRANSIENT_WORK
-uint8_t *p;
-uint32_t u32;
-#endif
-
-#if GIF_TRANSIENT_WORK
     GIFWorkEnd(&_gif);
-#endif
-    memset(&_gif, 0, sizeof(_gif));
-#if GIF_RGB565_ONLY
-    if (ucPaletteType != GIF_PALETTE_RGB565_LE && ucPaletteType != GIF_PALETTE_RGB565_BE)
-        _gif.iError = GIF_UNSUPPORTED_FEATURE;
-#else
-    if (ucPaletteType > GIF_PALETTE_1BPP_OLED)
-        _gif.iError = GIF_INVALID_PARAMETER;
-#endif
-    _gif.ucPaletteType = ucPaletteType;
-    _gif.ucDrawType = GIF_DRAW_RAW; // assume RAW pixel handling
-    _gif.pFrameBuffer = NULL;
-#if !GIF_TRANSIENT_WORK
-    p = &_gif.ucLineBuf[0];
-    u32 = (uint32_t)(intptr_t)p;
-    u32 &= 15; // align on 16-byte boundary
-    if (u32 > 0) {
-        p += (16-u32);
-    }
-    _gif.pLineBufAligned = p;
-#endif
+    GIF_begin(&_gif, ucPaletteType);
 } /* begin() */
 //
 // Play a single frame
@@ -366,73 +303,22 @@ uint32_t u32;
 // -1 = error
 int AnimatedGIF::playFrame(bool bSync, int *delayMilliseconds, void *pUser)
 {
-int rc;
-#if !defined( __MACH__ ) && !defined( __LINUX__ )
-long lTime = millis();
-#endif
-#if GIF_TRANSIENT_WORK
-    struct GifWorkGuard {
-        GIFIMAGE *g;
-        explicit GifWorkGuard(GIFIMAGE *p) : g(p) {}
-        ~GifWorkGuard() { GIFWorkEnd(g); }
-    };
-    if (!GIFWorkBegin(&_gif)) {
-        if (delayMilliseconds)
-            *delayMilliseconds = 0;
-        return -1;
-    }
-    GifWorkGuard workGuard(&_gif);
+    int rc;
+#if !defined(__MACH__) && !defined(__LINUX__)
+    long lTime = millis();
 #endif
 
-    if (_gif.GIFFile.iPos >= _gif.GIFFile.iSize-1) // no more data exists
-    {
-        (*_gif.pfnSeek)(&_gif.GIFFile, 0); // seek to start
-    }
-    if (GIFParseInfo(&_gif, 0))
-    {
-        _gif.pUser = pUser;
-        if (_gif.iError == GIF_EMPTY_FRAME) // don't try to decode it
-            return 0;
-#if !GIF_DISABLE_TURBO
-        if (_gif.pTurboBuffer) {
-            rc = DecodeLZWTurbo(&_gif, 0);
-        } else
-#endif
-        {
-            rc = DecodeLZW(&_gif, 0);
-        }
-        if (rc != 0) // problem
-            return -1;
-    }
-    else
-    {
-        // The file is "malformed" in that there is a bunch of non-image data after
-        // the last frame. Return as if all is well, though if needed getLastError()
-        // can be used to see if a frame was actually processed:
-        // GIF_SUCCESS -> frame processed, GIF_EMPTY_FRAME -> no frame processed
-        if (_gif.iError == GIF_EMPTY_FRAME)
-        {
-	    if (delayMilliseconds)
-                *delayMilliseconds = 0;
-            return 0;
-        }
-        return -1; // error parsing the frame info, we may be at the end of the file
-    }
-#if GIF_TRANSIENT_WORK
-    GIFWorkEnd(&_gif); // release transient heap before blocking sync delay()
-#endif
-    // Return 1 for more frames or 0 if this was the last frame
-    if (bSync)
-    {
-#if !defined( __MACH__ ) && !defined( __LINUX__ ) 
+    rc = GIF_playFrame(&_gif, delayMilliseconds, pUser);
+#if !defined(__MACH__) && !defined(__LINUX__)
+    if (bSync && rc >= 0) {
         lTime = millis() - lTime;
-        if (lTime < _gif.iFrameDelay) // need to pause a bit
-           delay(_gif.iFrameDelay - lTime);
-#endif // __LINUX__
+        if (lTime < _gif.iFrameDelay)
+            delay(_gif.iFrameDelay - lTime);
     }
-    if (delayMilliseconds) // if not NULL, return the frame delay time
-        *delayMilliseconds = _gif.iFrameDelay;
-    return (_gif.GIFFile.iPos < _gif.GIFFile.iSize-10);
+#else
+    (void)bSync;
+#endif
+    return rc;
 } /* playFrame() */
 
 #if GIF_ENABLE_COOPERATIVE

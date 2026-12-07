@@ -133,6 +133,9 @@ static int GIFWorkBegin(GIFIMAGE *g)
     g->pLineBufAligned = rem ? (g->ucLineBuf + (16U - rem)) : g->ucLineBuf;
     return 1;
 } /* GIFWorkBegin() */
+#else
+static inline int GIFWorkBegin(GIFIMAGE *g) { (void)g; return 1; }
+static inline void GIFWorkEnd(GIFIMAGE *g) { (void)g; }
 #endif // GIF_TRANSIENT_WORK
 #if defined( PICO_BUILD ) || defined( __LINUX__ ) || defined( __MCUXPRESSO )
 static int32_t readFile(GIFFILE *pFile, uint8_t *pBuf, int32_t iLen);
@@ -202,11 +205,9 @@ void GIF_close(GIFIMAGE *pGIF)
         pGIF->GIFFile.fHandle = NULL;
         (*fn)(handle);
     }
-#if GIF_TRANSIENT_WORK
     GIFWorkEnd(pGIF);
-#endif
 #if GIF_ENABLE_COOPERATIVE
-    pGIF->ucCoopState = 0;
+    pGIF->coop.state = 0;
 #endif
 } /* GIF_close() */
 
@@ -239,11 +240,9 @@ void GIF_reset(GIFIMAGE *pGIF)
 {
     pGIF->iError = GIF_SUCCESS;
 #if GIF_ENABLE_COOPERATIVE
-    pGIF->ucCoopState = 0;
+    pGIF->coop.state = 0;
 #endif
-#if GIF_TRANSIENT_WORK
     GIFWorkEnd(pGIF);
-#endif
     (*pGIF->pfnSeek)(&pGIF->GIFFile, 0);
 } /* GIF_reset() */
 //
@@ -254,47 +253,37 @@ void GIF_reset(GIFIMAGE *pGIF)
 //
 int GIF_playFrame(GIFIMAGE *pGIF, int *delayMilliseconds, void *pUser)
 {
-int rc;
-int ret = 0;
+    int rc;
+    int ret = 0;
 
     if (delayMilliseconds)
-       *delayMilliseconds = 0; // clear any old valid
-#if GIF_TRANSIENT_WORK
+        *delayMilliseconds = 0;
     if (!GIFWorkBegin(pGIF))
         return -1;
-#endif
-    if (pGIF->GIFFile.iPos >= pGIF->GIFFile.iSize-1) // no more data exists
-    {   
-        (*pGIF->pfnSeek)(&pGIF->GIFFile, 0); // seek to start
+    if (pGIF->GIFFile.iPos >= pGIF->GIFFile.iSize - 1) {
+        (*pGIF->pfnSeek)(&pGIF->GIFFile, 0);
     }
-    if (GIFParseInfo(pGIF, 0))
-    {
-        pGIF->pUser = pUser;
-        if (pGIF->iError == GIF_EMPTY_FRAME) // don't try to decode it
-            goto done;
+    if (!GIFParseInfo(pGIF, 0)) {
+        ret = (pGIF->iError == GIF_EMPTY_FRAME) ? 0 : -1;
+        goto done;
+    }
+    pGIF->pUser = pUser;
+    if (pGIF->iError == GIF_EMPTY_FRAME)
+        goto done;
 #if !GIF_DISABLE_TURBO
-        if (pGIF->pTurboBuffer) { // the presence of the Turbo buffer indicates Turbo mode
-            rc = DecodeLZWTurbo(pGIF, 0);
-        } else
+    rc = (pGIF->pTurboBuffer) ? DecodeLZWTurbo(pGIF, 0) : DecodeLZW(pGIF, 0);
+#else
+    rc = DecodeLZW(pGIF, 0);
 #endif
-        {
-            rc = DecodeLZW(pGIF, 0);
-        }
-        if (rc != 0) // problem
-            goto done;
+    if (rc != 0) {
+        ret = -1;
+        goto done;
     }
-    else
-    {
-        goto done; // error parsing the frame info, we may be at the end of the file
-    }
-    // Return 1 for more frames or 0 if this was the last frame
-    if (delayMilliseconds) // if not NULL, return the frame delay time
+    if (delayMilliseconds)
         *delayMilliseconds = pGIF->iFrameDelay;
-    ret = (pGIF->GIFFile.iPos < pGIF->GIFFile.iSize-1);
+    ret = (pGIF->GIFFile.iPos < pGIF->GIFFile.iSize - 10);
 done:
-#if GIF_TRANSIENT_WORK
     GIFWorkEnd(pGIF);
-#endif
     return ret;
 } /* GIF_playFrame() */
 
@@ -1189,8 +1178,9 @@ static void DrawNewPixels(GIFIMAGE *pPage, GIFDRAW *pDraw)
         memcpy(d, s, pDraw->iWidth); // just overwrite the old pixels
     }
 } /* DrawNewPixels() */
+#if !GIF_DISABLE_TURBO
 //
-// Bounds-checked 32-bit bit-accumulator LZW code reader (pure C99 inline fast-path)
+// Bounds-checked 32-bit bit-accumulator LZW code reader (used by Turbo mode)
 //
 static inline int GIFReadCode(GIFIMAGE *pImage, uint32_t *pulBits, uint8_t *pucBitCount,
                               int iCodeSize, uint16_t sMask, uint16_t *pCode)
@@ -1198,11 +1188,7 @@ static inline int GIFReadCode(GIFIMAGE *pImage, uint32_t *pulBits, uint8_t *pucB
     uint32_t bits = *pulBits;
     uint8_t cnt = *pucBitCount;
     if (cnt < iCodeSize) {
-#if !GIF_DISABLE_TURBO
         uint8_t *pLZW = (pImage->pTurboBuffer) ? pImage->ucTurboLZW : pImage->ucLZW;
-#else
-        uint8_t *pLZW = pImage->ucLZW;
-#endif
         do {
             if (pImage->iLZWOff >= pImage->iLZWSize) {
                 if (pImage->bEndOfFrame || !GIFGetMoreData(pImage) || pImage->iLZWOff >= pImage->iLZWSize) {
@@ -1219,8 +1205,6 @@ static inline int GIFReadCode(GIFIMAGE *pImage, uint32_t *pulBits, uint8_t *pucB
     *pucBitCount = (uint8_t)(cnt - iCodeSize);
     return 1;
 } /* GIFReadCode() */
-
-#if !GIF_DISABLE_TURBO
 //
 // LZWCopyBytes
 //
@@ -1453,13 +1437,18 @@ static void GIFEmitPixels(GIFIMAGE *pPage, const uint8_t *s, int iPixCount)
 {
     uint8_t *buf = pPage->pLineBufAligned + (pPage->iWidth - pPage->iXCount);
     while (iPixCount > 0 && pPage->iYCount > 0) {
-        if (pPage->iXCount > iPixCount) {
-            memcpy(buf, s, (size_t)iPixCount);
-            pPage->iXCount = (uint16_t)(pPage->iXCount - iPixCount);
+        int iXCount = pPage->iXCount;
+        if (iXCount > iPixCount) {
+            if (iPixCount == 1) {
+                *buf = *s;
+            } else {
+                memcpy(buf, s, (size_t)iPixCount);
+            }
+            pPage->iXCount = (uint16_t)(iXCount - iPixCount);
             return;
         } else {
             GIFDRAW gd;
-            int take = pPage->iXCount;
+            int take = iXCount;
             memcpy(buf, s, (size_t)take);
             s += take;
             iPixCount -= take;
@@ -1533,40 +1522,25 @@ static void GIFEmitPixels(GIFIMAGE *pPage, const uint8_t *s, int iPixCount)
     }
 } /* GIFEmitPixels() */
 
-//
-// Compact dictionary accessors (GIF_DICT_MODE: 0=standard, 16=16-bit prefix, 12=packed 12-bit prefix)
-//
 #if GIF_DICT_MODE == 12
-static inline uint16_t GIFGetPrefix(const GIFIMAGE *g, unsigned int code)
-{
-    unsigned int pair = (code >> 1) * 3U;
-    if ((code & 1U) == 0U) {
-        return (uint16_t)(g->ucGIFPrefix12[pair] | ((uint16_t)(g->ucGIFPrefix12[pair + 1U] & 0x0FU) << 8));
-    } else {
-        return (uint16_t)((g->ucGIFPrefix12[pair + 1U] >> 4) | ((uint16_t)g->ucGIFPrefix12[pair + 2U] << 4));
-    }
-}
+// Split-plane 12-bit prefix storage inside ucGIFPrefix12 (6144 B): [0..4095]=lo8, [4096..6143]=hi4
 static inline void GIFSetPrefix(GIFIMAGE *g, unsigned int code, uint16_t val)
 {
-    unsigned int pair = (code >> 1) * 3U;
-    if ((code & 1U) == 0U) {
-        g->ucGIFPrefix12[pair] = (uint8_t)(val & 0xFFU);
-        g->ucGIFPrefix12[pair + 1U] = (uint8_t)((g->ucGIFPrefix12[pair + 1U] & 0xF0U) | ((val >> 8) & 0x0FU));
-    } else {
-        g->ucGIFPrefix12[pair + 1U] = (uint8_t)((g->ucGIFPrefix12[pair + 1U] & 0x0FU) | ((val & 0x0FU) << 4));
-        g->ucGIFPrefix12[pair + 2U] = (uint8_t)((val >> 4) & 0xFFU);
-    }
+    uint8_t *lo = g->ucGIFPrefix12;
+    uint8_t *hi = lo + (1U << MAX_CODE_SIZE);
+    unsigned int idx = code >> 1;
+    unsigned int shift = (code & 1U) << 2;
+    uint8_t mask = (uint8_t)(0xF0U >> shift);
+    lo[code] = (uint8_t)(val & 0xFFU);
+    hi[idx] = (uint8_t)((hi[idx] & mask) | (((val >> 8) & 0x0FU) << shift));
 }
-static inline uint8_t GIFGetSuffix(const GIFIMAGE *g, unsigned int code) { return g->ucGIFPixels[code]; }
-static inline void GIFSetSuffix(GIFIMAGE *g, unsigned int code, uint8_t val) { g->ucGIFPixels[code] = val; }
-#elif GIF_DICT_MODE == 16
-static inline uint16_t GIFGetPrefix(const GIFIMAGE *g, unsigned int code) { return g->usGIFTable[code]; }
-static inline void GIFSetPrefix(GIFIMAGE *g, unsigned int code, uint16_t val) { g->usGIFTable[code] = val; }
-static inline uint8_t GIFGetSuffix(const GIFIMAGE *g, unsigned int code) { return g->ucGIFPixels[code]; }
-static inline void GIFSetSuffix(GIFIMAGE *g, unsigned int code, uint8_t val) { g->ucGIFPixels[code] = val; }
+#define GIF_LOAD_PREFIX(curVal) \
+    ((unsigned int)(prefLo[(curVal)] | ((unsigned int)((prefHi[(curVal) >> 1] >> (((curVal) & 1U) << 2)) & 0x0FU) << 8)))
 #else
-static inline uint16_t GIFGetPrefix(const GIFIMAGE *g, unsigned int code) { return g->usGIFTable[code]; }
-static inline uint8_t GIFGetSuffix(const GIFIMAGE *g, unsigned int code) { return g->ucGIFPixels[PIXEL_LAST + code]; }
+#if GIF_DICT_MODE == 16
+static inline void GIFSetPrefix(GIFIMAGE *g, unsigned int code, uint16_t val) { g->usGIFTable[code] = val; }
+#endif
+#define GIF_LOAD_PREFIX(curVal) ((unsigned int)giftabs[(curVal)])
 #endif
 
 //
@@ -1577,6 +1551,17 @@ static int GIFEmitChainChunked(GIFIMAGE *pPage, unsigned int walkCode, unsigned 
                                int isKwKwK, uint8_t *pFirstChar)
 {
     uint8_t *pEnd = pPage->ucFileBuf;
+#if GIF_DICT_MODE == 12
+    const uint8_t *prefLo = pPage->ucGIFPrefix12;
+    const uint8_t *prefHi = prefLo + (1U << MAX_CODE_SIZE);
+    const uint8_t *gifpels = pPage->ucGIFPixels;
+#elif GIF_DICT_MODE == 16
+    const uint16_t *giftabs = pPage->usGIFTable;
+    const uint8_t *gifpels = pPage->ucGIFPixels;
+#else
+    const uint16_t *giftabs = pPage->usGIFTable;
+    const uint8_t *gifpels = &pPage->ucGIFPixels[PIXEL_LAST];
+#endif
     int totalWalkLen = alreadyPopped;
     uint8_t firstChar;
     int remFromTail;
@@ -1588,7 +1573,7 @@ static int GIFEmitChainChunked(GIFIMAGE *pPage, unsigned int walkCode, unsigned 
             return 1;
         }
         totalWalkLen++;
-        link = GIFGetPrefix(pPage, cur);
+        link = GIF_LOAD_PREFIX(cur);
         if (link >= cur) {
             pPage->iError = GIF_DECODE_ERROR;
             return 1;
@@ -1607,14 +1592,14 @@ static int GIFEmitChainChunked(GIFIMAGE *pPage, unsigned int walkCode, unsigned 
         uint8_t *dst = pEnd + take;
         int k;
         for (k = 0; k < skip; k++) {
-            node = GIFGetPrefix(pPage, node);
+            node = GIF_LOAD_PREFIX(node);
         }
         for (k = 0; k < take; k++) {
             if (node < cc) {
                 *(--dst) = (uint8_t)node;
             } else {
-                *(--dst) = GIFGetSuffix(pPage, node);
-                node = GIFGetPrefix(pPage, node);
+                *(--dst) = gifpels[node];
+                node = GIF_LOAD_PREFIX(node);
             }
         }
         GIFEmitPixels(pPage, pEnd, take);
@@ -1626,25 +1611,51 @@ static int GIFEmitChainChunked(GIFIMAGE *pPage, unsigned int walkCode, unsigned 
     return 0;
 } /* GIFEmitChainChunked() */
 
-#if GIF_DICT_MODE != 0
 //
-// GIFExpandAndEmit: compact dictionary expansion without PIXEL_FIRST table.
-// Expands code (or oldcode for KwKwK) in one pass; the root byte at *s gives firstChar.
+// GIFExpandAndEmit: unified dictionary expansion across all GIF_DICT_MODE (0, 12, 16).
+// Fast-paths single-pixel root codes directly into the line buffer; spills longer chains to ucFileBuf.
 //
-static int GIFExpandAndEmit(GIFIMAGE *pPage, unsigned int code, unsigned int oldcode,
+static int GIFExpandAndEmit(GIFIMAGE *pPage, unsigned int walkCode, int isKwKwK,
                             unsigned int cc, unsigned int nextcode, uint8_t *pFirstChar)
 {
-    int isKwKwK = (code == nextcode);
-    unsigned int walkCode = isKwKwK ? oldcode : code;
     unsigned int cur = walkCode;
-    uint8_t *pEnd = pPage->ucFileBuf;
-    uint8_t *s = pEnd + FILE_BUF_SIZE - (isKwKwK ? 1 : 0);
+    uint8_t *pEnd, *s;
+#if GIF_DICT_MODE == 12
+    const uint8_t *prefLo = pPage->ucGIFPrefix12;
+    const uint8_t *prefHi = prefLo + (1U << MAX_CODE_SIZE);
+    const uint8_t *gifpels = pPage->ucGIFPixels;
+#elif GIF_DICT_MODE == 16
+    const uint16_t *giftabs = pPage->usGIFTable;
+    const uint8_t *gifpels = pPage->ucGIFPixels;
+#else
+    const uint16_t *giftabs = pPage->usGIFTable;
+    const uint8_t *gifpels = &pPage->ucGIFPixels[PIXEL_LAST];
+#endif
     uint8_t firstChar;
     int iPixCount;
 
+    if (cur >= nextcode) {
+        pPage->iError = GIF_DECODE_ERROR;
+        return 1;
+    }
+    if (cur < cc && !isKwKwK) {
+        uint8_t px = (uint8_t)cur;
+        int iXCount = pPage->iXCount;
+        if (pFirstChar) *pFirstChar = px;
+        if (iXCount > 1) {
+            pPage->pLineBufAligned[pPage->iWidth - iXCount] = px;
+            pPage->iXCount = (uint16_t)(iXCount - 1);
+        } else {
+            GIFEmitPixels(pPage, &px, 1);
+        }
+        return 0;
+    }
+
+    pEnd = pPage->ucFileBuf;
+    s = pEnd + FILE_BUF_SIZE - (isKwKwK ? 1 : 0);
     while (cur >= cc) {
         unsigned int link;
-        if (cur >= nextcode || cur <= (cc + 1U)) {
+        if (cur <= (cc + 1U)) {
             pPage->iError = GIF_DECODE_ERROR;
             return 1;
         }
@@ -1652,8 +1663,8 @@ static int GIFExpandAndEmit(GIFIMAGE *pPage, unsigned int code, unsigned int old
             return GIFEmitChainChunked(pPage, walkCode, cur, cc, nextcode,
                                        FILE_BUF_SIZE - (isKwKwK ? 1 : 0), isKwKwK, pFirstChar);
         }
-        *(--s) = GIFGetSuffix(pPage, cur);
-        link = GIFGetPrefix(pPage, cur);
+        *(--s) = gifpels[cur];
+        link = GIF_LOAD_PREFIX(cur);
         if (link >= cur) {
             pPage->iError = GIF_DECODE_ERROR;
             return 1;
@@ -1669,98 +1680,12 @@ static int GIFExpandAndEmit(GIFIMAGE *pPage, unsigned int code, unsigned int old
     if (isKwKwK) {
         pEnd[FILE_BUF_SIZE - 1] = firstChar;
     }
-    *pFirstChar = firstChar;
+    if (pFirstChar) *pFirstChar = firstChar;
     iPixCount = (int)(intptr_t)(pEnd + FILE_BUF_SIZE - s);
     GIFEmitPixels(pPage, s, iPixCount);
     return 0;
 } /* GIFExpandAndEmit() */
-#else
-//
-// GIFMakePels: expand one LZW code and emit pixels; returns 0 on success, 1 on error
-//
-#if GIF_LAZY_RESET
-static int GIFMakePels(GIFIMAGE *pPage, unsigned int code, unsigned int cc, unsigned int nextcode)
-{
-    int iPixCount;
-    unsigned int walkCode = code;
-    unsigned short *giftabs;
-    unsigned char *s, *pEnd, *gifpels;
-
-    pEnd = pPage->ucFileBuf;
-    s = pEnd + FILE_BUF_SIZE;
-    giftabs = pPage->usGIFTable;
-    gifpels = &pPage->ucGIFPixels[PIXEL_LAST];
-
-    while (code >= cc) {
-        unsigned int link;
-        if (code >= nextcode || code <= (cc + 1U)) {
-            pPage->iError = GIF_DECODE_ERROR;
-            return 1;
-        }
-        if (s == pEnd) {
-            return GIFEmitChainChunked(pPage, walkCode, code, cc, nextcode, FILE_BUF_SIZE, 0, NULL);
-        }
-        *(--s) = gifpels[code];
-        link = giftabs[code];
-        if (link >= code) {
-            pPage->iError = GIF_DECODE_ERROR;
-            return 1;
-        }
-        code = link;
-    }
-    if (s == pEnd) {
-        return GIFEmitChainChunked(pPage, walkCode, code, cc, nextcode, FILE_BUF_SIZE, 0, NULL);
-    }
-    *(--s) = (unsigned char)code;
-    iPixCount = (int)(intptr_t)(pEnd + FILE_BUF_SIZE - s);
-    GIFEmitPixels(pPage, s, iPixCount);
-    return 0;
-} /* GIFMakePels() */
-#else
-static int GIFMakePels(GIFIMAGE *pPage, unsigned int code, unsigned int cc, unsigned int nextcode)
-{
-    int iPixCount;
-    unsigned short *giftabs;
-    unsigned char *s, *pEnd, *gifpels;
-    (void)cc;
-    (void)nextcode;
-
-    pEnd = pPage->ucFileBuf;
-    s = pEnd + FILE_BUF_SIZE;
-    giftabs = pPage->usGIFTable;
-    gifpels = &pPage->ucGIFPixels[PIXEL_LAST];
-
-    while (code < LINK_UNUSED) {
-        unsigned int link;
-        if (code >= (1U << MAX_CODE_SIZE) || s == pEnd) {
-            pPage->iError = GIF_DECODE_ERROR;
-            return 1;
-        }
-        *(--s) = gifpels[code];
-        link = giftabs[code];
-        if (link < LINK_UNUSED && link >= code) {
-            pPage->iError = GIF_DECODE_ERROR;
-            return 1;
-        }
-        code = link;
-    }
-    if (code != LINK_END) {
-        pPage->iError = GIF_DECODE_ERROR;
-        return 1;
-    }
-    iPixCount = (int)(intptr_t)(pEnd + FILE_BUF_SIZE - s);
-    GIFEmitPixels(pPage, s, iPixCount);
-    return 0;
-} /* GIFMakePels() */
-#endif
-#endif // GIF_DICT_MODE != 0
-
-#define GET_CODE_STATE do { \
-    if (!GIFReadCode(pImage, &st->ulBits, &st->ucBitCount, (int)st->codesize, st->sMask, &code)) { \
-        st->state = GIF_COOP_ERROR; \
-        return GIF_DECODE_ERR; \
-    } \
-} while (0)
+#undef GIF_LOAD_PREFIX
 
 enum {
     GIF_COOP_IDLE = 0,
@@ -1771,19 +1696,27 @@ enum {
     GIF_COOP_ERROR = 5
 };
 
-typedef struct gif_lzw_state_tag {
-    uint32_t ulBits;
-    uint16_t oldcode;
-    uint16_t nextcode;
-    uint16_t nextlim;
-    uint16_t sMask;
-    uint16_t cc;
-    uint16_t eoi;
-    uint8_t codesize;
-    uint8_t ucBitCount;
-    uint8_t state;
-    uint8_t firstChar;
-} GIFLZWState;
+static inline int GIFCoopYield(uint16_t startY, uint16_t curY, uint16_t *prevY, int *codesRun,
+                               uint32_t startUs, uint32_t budgetUs, int maxLines, int allowLines)
+{
+#if GIF_ENABLE_COOPERATIVE
+    (*codesRun)++;
+    if (allowLines && maxLines > 0) {
+        if ((int)(startY - curY) >= maxLines) return 1;
+    } else if (maxLines == 0) {
+        if (budgetUs == 0 ||
+            (((allowLines && curY != *prevY) || (*codesRun & 15) == 0) &&
+             (uint32_t)(GIF_MICROS() - startUs) >= budgetUs)) {
+            return 1;
+        }
+    }
+    *prevY = curY;
+#else
+    (void)startY; (void)curY; (void)prevY; (void)codesRun;
+    (void)startUs; (void)budgetUs; (void)maxLines; (void)allowLines;
+#endif
+    return 0;
+}
 
 static void GIFLZWInitState(GIFIMAGE *pImage, GIFLZWState *st)
 {
@@ -1885,145 +1818,161 @@ static inline int GIFLZWRun(GIFIMAGE *pImage, GIFLZWState *st, int bBounded,
                             uint32_t u32StartUs, uint32_t u32BudgetUs, int iMaxLines)
 {
     uint16_t startYCount = pImage->iYCount;
+    uint16_t prevY = startYCount;
     int codesRun = 0;
+    uint32_t ulBits = st->ulBits;
+    uint16_t oldcode = st->oldcode;
+    uint16_t nextcode = st->nextcode;
+    uint16_t nextlim = st->nextlim;
+    uint16_t sMask = st->sMask;
+    uint16_t cc = st->cc;
+    uint16_t eoi = st->eoi;
+    uint8_t codesize = st->codesize;
+    uint8_t ucBitCount = st->ucBitCount;
+    uint8_t firstChar = st->firstChar;
+    uint8_t *pLZW = pImage->ucLZW;
+    int lzwOff = pImage->iLZWOff;
+    int lzwSize = pImage->iLZWSize;
     uint16_t code;
+    uint8_t exitState;
+    int retVal;
+
+#define READ_CODE_LOCAL(outVar) do { \
+    while (ucBitCount < codesize) { \
+        if (lzwOff >= lzwSize) { \
+            pImage->iLZWOff = lzwOff; \
+            if (pImage->bEndOfFrame || !GIFGetMoreData(pImage) || pImage->iLZWOff >= pImage->iLZWSize) { \
+                pImage->iError = GIF_EARLY_EOF; \
+                lzwOff = pImage->iLZWOff; \
+                goto err_out; \
+            } \
+            lzwOff = pImage->iLZWOff; \
+            lzwSize = pImage->iLZWSize; \
+        } \
+        ulBits |= (uint32_t)pLZW[lzwOff++] << ucBitCount; \
+        ucBitCount = (uint8_t)(ucBitCount + 8); \
+    } \
+    (outVar) = (uint16_t)(ulBits & sMask); \
+    ulBits >>= codesize; \
+    ucBitCount = (uint8_t)(ucBitCount - codesize); \
+} while (0)
+
+    if (st->state == GIF_COOP_WAIT_FIRST) {
+wait_first:
+        for (;;) {
+            READ_CODE_LOCAL(code);
+            if (code == cc) {
+                if (bBounded && GIFCoopYield(startYCount, pImage->iYCount, &prevY, &codesRun, u32StartUs, u32BudgetUs, iMaxLines, 0)) {
+                    exitState = GIF_COOP_WAIT_FIRST;
+                    retVal = GIF_DECODE_MORE;
+                    goto save_out;
+                }
+                continue;
+            }
+            if (code == eoi) goto done_frame;
+            if (code >= cc) {
+                pImage->iError = GIF_DECODE_ERROR;
+                goto err_out;
+            }
+            firstChar = (uint8_t)code;
+            oldcode = code;
+            if (pImage->iXCount > 1) {
+                pImage->pLineBufAligned[pImage->iWidth - pImage->iXCount] = firstChar;
+                pImage->iXCount--;
+            } else {
+                GIFEmitPixels(pImage, &firstChar, 1);
+            }
+            if (pImage->iYCount == 0) goto done_frame;
+            if (bBounded && GIFCoopYield(startYCount, pImage->iYCount, &prevY, &codesRun, u32StartUs, u32BudgetUs, iMaxLines, 1)) {
+                exitState = GIF_COOP_LOOP;
+                retVal = GIF_DECODE_MORE;
+                goto save_out;
+            }
+            break;
+        }
+    }
+
+    if (pImage->iYCount == 0) goto done_frame;
 
     for (;;) {
-        uint16_t prevY = pImage->iYCount;
-        if (st->state == GIF_COOP_WAIT_FIRST) {
-            GET_CODE_STATE;
-            if (code == st->cc) {
-#if GIF_ENABLE_COOPERATIVE
-                if (bBounded) {
-                    codesRun++;
-                    if (iMaxLines == 0 && (u32BudgetUs == 0 || ((codesRun & 15) == 0 && (uint32_t)(GIF_MICROS() - u32StartUs) >= u32BudgetUs))) {
-                        return GIF_DECODE_MORE;
-                    }
-                }
-#endif
-                continue;
-            }
-            if (code == st->eoi) {
-                st->state = GIF_COOP_FRAME_DONE;
-                return GIF_DECODE_FRAME_DONE;
-            }
-            if (code >= st->cc) {
-                pImage->iError = GIF_DECODE_ERROR;
-                st->state = GIF_COOP_ERROR;
-                return GIF_DECODE_ERR;
-            }
-            st->firstChar = (uint8_t)code;
-            st->oldcode = code;
-#if GIF_DICT_MODE != 0
-            {
-                uint8_t firstPix = st->firstChar;
-                GIFEmitPixels(pImage, &firstPix, 1);
-            }
-#else
-            if (GIFMakePels(pImage, code, st->cc, st->nextcode) != 0) {
-                st->state = GIF_COOP_ERROR;
-                return GIF_DECODE_ERR;
-            }
-#endif
-            st->state = GIF_COOP_LOOP;
-            if (pImage->iYCount == 0) {
-                st->state = GIF_COOP_FRAME_DONE;
-                return GIF_DECODE_FRAME_DONE;
-            }
-        } else {
-            if (pImage->iYCount == 0) {
-                st->state = GIF_COOP_FRAME_DONE;
-                return GIF_DECODE_FRAME_DONE;
-            }
-            GET_CODE_STATE;
-            if (code == st->cc) {
-                st->codesize = (uint8_t)(pImage->ucCodeStart + 1U);
-                st->nextlim = (uint16_t)(1U << st->codesize);
-                st->sMask = (uint16_t)(st->nextlim - 1U);
-                st->nextcode = (uint16_t)(st->cc + 2U);
+        READ_CODE_LOCAL(code);
+        if (code == cc) {
+            codesize = (uint8_t)(pImage->ucCodeStart + 1U);
+            nextlim = (uint16_t)(1U << codesize);
+            sMask = (uint16_t)(nextlim - 1U);
+            nextcode = (uint16_t)(cc + 2U);
 #if GIF_DICT_MODE == 0 && !GIF_LAZY_RESET
-                memset(&pImage->usGIFTable[st->cc], LINK_UNUSED, GIF_TABLE_BYTES - sizeof(pImage->usGIFTable[0]) * st->cc);
+            memset(&pImage->usGIFTable[cc], LINK_UNUSED, GIF_TABLE_BYTES - sizeof(pImage->usGIFTable[0]) * cc);
 #endif
-                st->state = GIF_COOP_WAIT_FIRST;
-#if GIF_ENABLE_COOPERATIVE
-                if (bBounded) {
-                    codesRun++;
-                    if (iMaxLines == 0 && (u32BudgetUs == 0 || ((codesRun & 15) == 0 && (uint32_t)(GIF_MICROS() - u32StartUs) >= u32BudgetUs))) {
-                        return GIF_DECODE_MORE;
-                    }
-                }
-#endif
-                continue;
+            if (bBounded && GIFCoopYield(startYCount, pImage->iYCount, &prevY, &codesRun, u32StartUs, u32BudgetUs, iMaxLines, 0)) {
+                exitState = GIF_COOP_WAIT_FIRST;
+                retVal = GIF_DECODE_MORE;
+                goto save_out;
             }
-            if (code == st->eoi) {
-                st->state = GIF_COOP_FRAME_DONE;
-                return GIF_DECODE_FRAME_DONE;
-            }
-            if (code > st->nextcode || code >= (1U << MAX_CODE_SIZE) ||
-                (st->nextcode >= (1U << MAX_CODE_SIZE) && code == st->nextcode)) {
-                pImage->iError = GIF_DECODE_ERROR;
-                st->state = GIF_COOP_ERROR;
-                return GIF_DECODE_ERR;
-            }
+            goto wait_first;
+        }
+        if (code == eoi) goto done_frame;
+        if (code > nextcode || code >= (1U << MAX_CODE_SIZE) ||
+            (nextcode >= (1U << MAX_CODE_SIZE) && code == nextcode)) {
+            pImage->iError = GIF_DECODE_ERROR;
+            goto err_out;
+        }
 #if GIF_DICT_MODE != 0
-            if (GIFExpandAndEmit(pImage, code, st->oldcode, st->cc, st->nextcode, &st->firstChar) != 0) {
-                st->state = GIF_COOP_ERROR;
-                return GIF_DECODE_ERR;
+        {
+            int isKwKwK = (code == nextcode);
+            if (GIFExpandAndEmit(pImage, isKwKwK ? oldcode : code, isKwKwK, cc, nextcode, &firstChar) != 0)
+                goto err_out;
+            if (nextcode < nextlim) {
+                GIFSetPrefix(pImage, nextcode, oldcode);
+                pImage->ucGIFPixels[nextcode] = firstChar;
             }
-            if (st->nextcode < st->nextlim) {
-                GIFSetPrefix(pImage, st->nextcode, st->oldcode);
-                GIFSetSuffix(pImage, st->nextcode, st->firstChar);
-            }
+        }
 #else
-            if (st->nextcode < st->nextlim) {
-                pImage->usGIFTable[st->nextcode] = st->oldcode;
-                pImage->ucGIFPixels[PIXEL_FIRST + st->nextcode] = st->firstChar;
-                pImage->ucGIFPixels[PIXEL_LAST + st->nextcode] = st->firstChar = pImage->ucGIFPixels[PIXEL_FIRST + code];
-            }
+        if (nextcode < nextlim) {
+            pImage->usGIFTable[nextcode] = oldcode;
+            pImage->ucGIFPixels[PIXEL_FIRST + nextcode] = firstChar;
+            pImage->ucGIFPixels[PIXEL_LAST + nextcode] = firstChar = pImage->ucGIFPixels[PIXEL_FIRST + code];
+        }
 #endif
-            if (st->nextcode < (1U << MAX_CODE_SIZE)) st->nextcode++;
-            if (st->nextcode >= st->nextlim && st->codesize < MAX_CODE_SIZE) {
-                st->codesize++;
-                st->nextlim <<= 1;
-                st->sMask = (uint16_t)(st->nextlim - 1U);
-            }
+        if (nextcode < (1U << MAX_CODE_SIZE)) nextcode++;
+        if (nextcode >= nextlim && codesize < MAX_CODE_SIZE) {
+            codesize++;
+            nextlim <<= 1;
+            sMask = (uint16_t)(nextlim - 1U);
+        }
 #if GIF_DICT_MODE == 0
-            if (GIFMakePels(pImage, code, st->cc, st->nextcode) != 0) {
-                st->state = GIF_COOP_ERROR;
-                return GIF_DECODE_ERR;
-            }
+        if (GIFExpandAndEmit(pImage, code, 0, cc, nextcode, NULL) != 0)
+            goto err_out;
 #endif
-            st->oldcode = code;
-            if (pImage->iYCount == 0) {
-                st->state = GIF_COOP_FRAME_DONE;
-                return GIF_DECODE_FRAME_DONE;
-            }
+        oldcode = code;
+        if (pImage->iYCount == 0) goto done_frame;
+        if (bBounded && GIFCoopYield(startYCount, pImage->iYCount, &prevY, &codesRun, u32StartUs, u32BudgetUs, iMaxLines, 1)) {
+            exitState = GIF_COOP_LOOP;
+            retVal = GIF_DECODE_MORE;
+            goto save_out;
         }
-
-#if GIF_ENABLE_COOPERATIVE
-        if (bBounded) {
-            codesRun++;
-            if (iMaxLines > 0) {
-                if ((int)(startYCount - pImage->iYCount) >= iMaxLines) {
-                    return GIF_DECODE_MORE;
-                }
-            } else {
-                if (u32BudgetUs == 0 ||
-                    ((pImage->iYCount != prevY || (codesRun & 15) == 0) && (uint32_t)(GIF_MICROS() - u32StartUs) >= u32BudgetUs)) {
-                    return GIF_DECODE_MORE;
-                }
-            }
-        }
-#else
-        (void)bBounded;
-        (void)u32StartUs;
-        (void)u32BudgetUs;
-        (void)iMaxLines;
-        (void)startYCount;
-        (void)codesRun;
-        (void)prevY;
-#endif
     }
+
+done_frame:
+    exitState = GIF_COOP_FRAME_DONE;
+    retVal = GIF_DECODE_FRAME_DONE;
+    goto save_out;
+err_out:
+    exitState = GIF_COOP_ERROR;
+    retVal = GIF_DECODE_ERR;
+save_out:
+    st->ulBits = ulBits;
+    st->oldcode = oldcode;
+    st->nextcode = nextcode;
+    st->nextlim = nextlim;
+    st->sMask = sMask;
+    st->codesize = codesize;
+    st->ucBitCount = ucBitCount;
+    st->firstChar = firstChar;
+    st->state = exitState;
+    pImage->iLZWOff = lzwOff;
+    return retVal;
+#undef READ_CODE_LOCAL
 } /* GIFLZWRun() */
 
 //
@@ -2045,134 +1994,80 @@ static int DecodeLZW(GIFIMAGE *pImage, int iOptions)
 #if GIF_ENABLE_COOPERATIVE
 int GIF_beginFrame(GIFIMAGE *pGIF, void *pUser)
 {
-    GIFLZWState st;
     if (!pGIF || !pGIF->pfnRead || !pGIF->pfnSeek) {
         if (pGIF) {
             pGIF->iError = GIF_INVALID_PARAMETER;
-            pGIF->ucCoopState = GIF_COOP_ERROR;
+            pGIF->coop.state = GIF_COOP_ERROR;
         }
         return 0;
     }
     if (pGIF->GIFFile.iPos >= pGIF->GIFFile.iSize) {
         pGIF->iError = GIF_EMPTY_FRAME;
-        pGIF->ucCoopState = GIF_COOP_END;
+        pGIF->coop.state = GIF_COOP_END;
         return 0;
     }
-#if GIF_TRANSIENT_WORK
     if (!GIFWorkBegin(pGIF)) {
-        pGIF->ucCoopState = GIF_COOP_ERROR;
+        pGIF->coop.state = GIF_COOP_ERROR;
         return 0;
     }
-#endif
-    if (!GIFParseInfo(pGIF, 0)) {
-#if GIF_TRANSIENT_WORK
+    if (!GIFParseInfo(pGIF, 0) || pGIF->iError == GIF_EMPTY_FRAME) {
         GIFWorkEnd(pGIF);
-#endif
-        pGIF->ucCoopState = (pGIF->iError == GIF_EMPTY_FRAME) ? GIF_COOP_END : GIF_COOP_ERROR;
-        return 0;
-    }
-    if (pGIF->iError == GIF_EMPTY_FRAME) {
-#if GIF_TRANSIENT_WORK
-        GIFWorkEnd(pGIF);
-#endif
-        pGIF->ucCoopState = GIF_COOP_END;
+        pGIF->coop.state = (pGIF->iError == GIF_EMPTY_FRAME) ? GIF_COOP_END : GIF_COOP_ERROR;
         return 0;
     }
     pGIF->pUser = pUser;
     if (GIFLZWStartFrame(pGIF) != 0) {
-#if GIF_TRANSIENT_WORK
         GIFWorkEnd(pGIF);
-#endif
-        pGIF->ucCoopState = GIF_COOP_ERROR;
+        pGIF->coop.state = GIF_COOP_ERROR;
         return 0;
     }
-    GIFLZWInitState(pGIF, &st);
-    pGIF->ulCoopBits = st.ulBits;
-    pGIF->usCoopOldCode = st.oldcode;
-    pGIF->usCoopNextCode = st.nextcode;
-    pGIF->usCoopNextLim = st.nextlim;
-    pGIF->usCoopMask = st.sMask;
-    pGIF->usCoopCC = st.cc;
-    pGIF->usCoopEOI = st.eoi;
-    pGIF->ucCoopCodeSize = st.codesize;
-    pGIF->ucCoopBitCount = st.ucBitCount;
-    pGIF->ucCoopState = st.state;
-    pGIF->ucCoopFirstChar = st.firstChar;
+    GIFLZWInitState(pGIF, &pGIF->coop);
     return 1;
 } /* GIF_beginFrame() */
 
 static int GIFCoopAdvance(GIFIMAGE *pGIF, uint32_t u32BudgetUs, int iMaxLines, int *delayMilliseconds)
 {
-    GIFLZWState st;
     int rc;
     uint32_t startUs;
 
     if (!pGIF) return GIF_DECODE_ERR;
-    if (pGIF->ucCoopState == GIF_COOP_FRAME_DONE) {
+    if (pGIF->coop.state == GIF_COOP_FRAME_DONE) {
         if (delayMilliseconds) *delayMilliseconds = pGIF->iFrameDelay;
         return GIF_DECODE_FRAME_DONE;
     }
-    if (pGIF->ucCoopState == GIF_COOP_END) {
+    if (pGIF->coop.state == GIF_COOP_END) {
         if (delayMilliseconds) *delayMilliseconds = 0;
         return GIF_DECODE_END;
     }
-    if (pGIF->ucCoopState != GIF_COOP_WAIT_FIRST && pGIF->ucCoopState != GIF_COOP_LOOP) {
+    if (pGIF->coop.state != GIF_COOP_WAIT_FIRST && pGIF->coop.state != GIF_COOP_LOOP) {
         pGIF->iError = GIF_INVALID_PARAMETER;
         return GIF_DECODE_ERR;
     }
 #if GIF_TRANSIENT_WORK
     if (!pGIF->pSmallWork) {
         pGIF->iError = GIF_INVALID_PARAMETER;
-        pGIF->ucCoopState = GIF_COOP_ERROR;
+        pGIF->coop.state = GIF_COOP_ERROR;
         return GIF_DECODE_ERR;
     }
 #endif
 
-    st.ulBits = pGIF->ulCoopBits;
-    st.oldcode = pGIF->usCoopOldCode;
-    st.nextcode = pGIF->usCoopNextCode;
-    st.nextlim = pGIF->usCoopNextLim;
-    st.sMask = pGIF->usCoopMask;
-    st.cc = pGIF->usCoopCC;
-    st.eoi = pGIF->usCoopEOI;
-    st.codesize = pGIF->ucCoopCodeSize;
-    st.ucBitCount = pGIF->ucCoopBitCount;
-    st.state = pGIF->ucCoopState;
-    st.firstChar = pGIF->ucCoopFirstChar;
-
     startUs = (iMaxLines == 0 && u32BudgetUs > 0) ? GIF_MICROS() : 0;
-    rc = GIFLZWRun(pGIF, &st, 1, startUs, u32BudgetUs, iMaxLines);
-
-    pGIF->ulCoopBits = st.ulBits;
-    pGIF->usCoopOldCode = st.oldcode;
-    pGIF->usCoopNextCode = st.nextcode;
-    pGIF->usCoopNextLim = st.nextlim;
-    pGIF->usCoopMask = st.sMask;
-    pGIF->ucCoopCodeSize = st.codesize;
-    pGIF->ucCoopBitCount = st.ucBitCount;
-    pGIF->ucCoopState = st.state;
-    pGIF->ucCoopFirstChar = st.firstChar;
-
-    if (rc == GIF_DECODE_MORE) {
+    rc = GIFLZWRun(pGIF, &pGIF->coop, 1, startUs, u32BudgetUs, iMaxLines);
+    if (rc == GIF_DECODE_MORE)
         return GIF_DECODE_MORE;
-    }
     if (rc == GIF_DECODE_FRAME_DONE) {
         int finErr = GIFLZWFinishFrame(pGIF);
-#if GIF_TRANSIENT_WORK
         GIFWorkEnd(pGIF);
-#endif
         if (finErr != 0) {
-            pGIF->ucCoopState = GIF_COOP_ERROR;
+            pGIF->coop.state = GIF_COOP_ERROR;
             return GIF_DECODE_ERR;
         }
-        pGIF->ucCoopState = GIF_COOP_FRAME_DONE;
+        pGIF->coop.state = GIF_COOP_FRAME_DONE;
         if (delayMilliseconds) *delayMilliseconds = pGIF->iFrameDelay;
         return GIF_DECODE_FRAME_DONE;
     }
-#if GIF_TRANSIENT_WORK
     GIFWorkEnd(pGIF);
-#endif
-    pGIF->ucCoopState = GIF_COOP_ERROR;
+    pGIF->coop.state = GIF_COOP_ERROR;
     return GIF_DECODE_ERR;
 } /* GIFCoopAdvance() */
 
@@ -2190,7 +2085,7 @@ int GIF_decodeLines(GIFIMAGE *pGIF, int iMaxLines, int *delayMilliseconds)
 int GIF_frameComplete(const GIFIMAGE *pGIF)
 {
     if (!pGIF) return 1;
-    return (pGIF->ucCoopState == GIF_COOP_FRAME_DONE || pGIF->ucCoopState == GIF_COOP_END) ? 1 : 0;
+    return (pGIF->coop.state == GIF_COOP_FRAME_DONE || pGIF->coop.state == GIF_COOP_END) ? 1 : 0;
 } /* GIF_frameComplete() */
 #endif // GIF_ENABLE_COOPERATIVE
 

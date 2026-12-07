@@ -100,117 +100,16 @@
 #error "Define at most one GIF_PROFILE_* preset; combine features with GIF_ENABLE_COOPERATIVE=1 etc."
 #endif
 
-#if defined(GIF_PROFILE_MINIMAL)
-#ifndef GIF_DICT_MODE
-#define GIF_DICT_MODE 12
-#endif
-#ifndef GIF_FILE_BUF_SIZE
-#define GIF_FILE_BUF_SIZE 768
-#endif
-#ifndef GIF_LZW_BUF_SIZE
-#define GIF_LZW_BUF_SIZE 512
-#endif
-#ifndef GIF_RGB565_ONLY
-#define GIF_RGB565_ONLY 1
-#endif
-#ifndef GIF_DISABLE_TURBO
-#define GIF_DISABLE_TURBO 1
-#endif
-#ifndef GIF_LAZY_RESET
-#define GIF_LAZY_RESET 1
-#endif
-#elif defined(GIF_PROFILE_BALANCED)
-#ifndef GIF_DICT_MODE
-#define GIF_DICT_MODE 16
-#endif
-#ifndef GIF_FILE_BUF_SIZE
-#define GIF_FILE_BUF_SIZE 768
-#endif
-#ifndef GIF_LZW_BUF_SIZE
-#define GIF_LZW_BUF_SIZE 768
-#endif
-#ifndef GIF_RGB565_ONLY
-#define GIF_RGB565_ONLY 0
-#endif
-#ifndef GIF_DISABLE_TURBO
-#define GIF_DISABLE_TURBO 1
-#endif
-#ifndef GIF_LAZY_RESET
-#define GIF_LAZY_RESET 1
-#endif
-#elif defined(GIF_PROFILE_COOPERATIVE)
-#ifndef GIF_DICT_MODE
-#define GIF_DICT_MODE 16
-#endif
-#ifndef GIF_FILE_BUF_SIZE
-#define GIF_FILE_BUF_SIZE 768
-#endif
-#ifndef GIF_LZW_BUF_SIZE
-#define GIF_LZW_BUF_SIZE 768
-#endif
-#ifndef GIF_RGB565_ONLY
-#define GIF_RGB565_ONLY 0
-#endif
-#ifndef GIF_DISABLE_TURBO
-#define GIF_DISABLE_TURBO 1
-#endif
-#ifndef GIF_LAZY_RESET
-#define GIF_LAZY_RESET 1
-#endif
-#ifndef GIF_ENABLE_COOPERATIVE
-#define GIF_ENABLE_COOPERATIVE 1
-#endif
-#elif defined(GIF_PROFILE_TRANSIENT)
+//
+// Compile-time configuration (each macro overridable via -D or AnimatedGIF_config.h)
+//
 #ifndef GIF_TRANSIENT_WORK
+#ifdef GIF_PROFILE_TRANSIENT
 #define GIF_TRANSIENT_WORK 1
-#endif
-#ifndef GIF_DICT_MODE
-#define GIF_DICT_MODE 16
-#endif
-#ifndef GIF_FILE_BUF_SIZE
-#define GIF_FILE_BUF_SIZE 768
-#endif
-#ifndef GIF_LZW_BUF_SIZE
-#define GIF_LZW_BUF_SIZE (6*MAX_CHUNK_SIZE)
-#endif
-#ifndef GIF_RGB565_ONLY
-#define GIF_RGB565_ONLY 1
-#endif
-#ifndef GIF_DISABLE_TURBO
-#define GIF_DISABLE_TURBO 1
-#endif
-#ifndef GIF_LAZY_RESET
-#define GIF_LAZY_RESET 1
-#endif
-#endif
-
-//
-// LowMem & Experimental Compile-Time Configuration
-//
-// GIF_DICT_MODE:
-//   0  = Standard upstream tables (uint16_t prefix[4096] + uint8_t pixels[8192] = 16384 B)
-//   16 = Compact 16-bit prefix + 8-bit suffix (8192 + 4096 = 12288 B, saves 4096 B)
-//   12 = Packed 12-bit prefix + 8-bit suffix (6144 + 4096 = 10240 B, saves 6144 B)
-#ifndef GIF_DICT_MODE
-#define GIF_DICT_MODE 0
-#endif
-#if GIF_DICT_MODE != 0 && GIF_DICT_MODE != 16 && GIF_DICT_MODE != 12
-#error "GIF_DICT_MODE must be 0, 16, or 12"
-#endif
-
-// Enable lazy dictionary reset (1 = skip memset on Clear Code, 0 = legacy memset)
-#ifndef GIF_LAZY_RESET
-#define GIF_LAZY_RESET 1
-#endif
-#if GIF_DICT_MODE != 0 && !GIF_LAZY_RESET
-#error "Compact dictionary (GIF_DICT_MODE != 0) requires GIF_LAZY_RESET=1"
-#endif
-
-// Transient per-frame work buffers (1 = allocate LZW/table/line buffers only while decoding, 0 = static in struct)
-#ifndef GIF_TRANSIENT_WORK
+#else
 #define GIF_TRANSIENT_WORK 0
 #endif
-
+#endif
 #if GIF_TRANSIENT_WORK
 #ifndef GIF_MALLOC
 #define GIF_MALLOC(sz) malloc(sz)
@@ -223,14 +122,43 @@
 #endif
 #endif
 
-// Palette storage mode (1 = RGB565 LE/BE only, saves 512 B + Flash; 0 = all formats)
-#ifndef GIF_RGB565_ONLY
-#define GIF_RGB565_ONLY 0
+// 0 = standard (16 KB), 16 = 16-bit prefix + 8-bit suffix (12 KB), 12 = 12-bit split-plane + 8-bit suffix (10 KB)
+#ifndef GIF_DICT_MODE
+#if defined(GIF_PROFILE_MINIMAL)
+#define GIF_DICT_MODE 12
+#elif defined(GIF_PROFILE_BALANCED) || defined(GIF_PROFILE_COOPERATIVE) || defined(GIF_PROFILE_TRANSIENT)
+#define GIF_DICT_MODE 16
+#else
+#define GIF_DICT_MODE 0
+#endif
+#endif
+#if GIF_DICT_MODE != 0 && GIF_DICT_MODE != 16 && GIF_DICT_MODE != 12
+#error "GIF_DICT_MODE must be 0, 16, or 12"
 #endif
 
-// De-chunked LZW input buffer size (minimum 260 B to hold at least one 255-byte sub-block)
+#ifndef GIF_LAZY_RESET
+#define GIF_LAZY_RESET 1
+#endif
+#if GIF_DICT_MODE != 0 && !GIF_LAZY_RESET
+#error "Compact dictionary (GIF_DICT_MODE != 0) requires GIF_LAZY_RESET=1"
+#endif
+
+#ifndef GIF_RGB565_ONLY
+#if defined(GIF_PROFILE_MINIMAL) || defined(GIF_PROFILE_TRANSIENT)
+#define GIF_RGB565_ONLY 1
+#else
+#define GIF_RGB565_ONLY 0
+#endif
+#endif
+
 #ifndef GIF_LZW_BUF_SIZE
+#if defined(GIF_PROFILE_MINIMAL)
+#define GIF_LZW_BUF_SIZE 512
+#elif defined(GIF_PROFILE_BALANCED) || defined(GIF_PROFILE_COOPERATIVE)
+#define GIF_LZW_BUF_SIZE 768
+#else
 #define GIF_LZW_BUF_SIZE (6*MAX_CHUNK_SIZE)
+#endif
 #endif
 #if GIF_LZW_BUF_SIZE < 260
 #error "GIF_LZW_BUF_SIZE must be >= 260"
@@ -238,10 +166,12 @@
 #define LZW_BUF_SIZE GIF_LZW_BUF_SIZE
 #define LZW_HIGHWATER ((LZW_BUF_SIZE * 2) / 3)
 
-// Pixel expansion / temp buffer size (minimum 768 B for 256-color RGB palette reads;
-// chains longer than FILE_BUF_SIZE fall back to bounded multi-chunk emission)
 #ifndef GIF_FILE_BUF_SIZE
+#if defined(GIF_PROFILE_MINIMAL) || defined(GIF_PROFILE_BALANCED) || defined(GIF_PROFILE_COOPERATIVE) || defined(GIF_PROFILE_TRANSIENT)
+#define GIF_FILE_BUF_SIZE 768
+#else
 #define GIF_FILE_BUF_SIZE (1<<MAX_CODE_SIZE)
+#endif
 #endif
 #if GIF_FILE_BUF_SIZE < 768
 #error "GIF_FILE_BUF_SIZE must be >= 768 (max 256-color RGB palette size)"
@@ -255,14 +185,16 @@
 #define GIF_DISABLE_TURBO 0
 #endif
 #endif
-
 #if !GIF_DISABLE_TURBO && ((GIF_DICT_MODE != 0) || (GIF_FILE_BUF_SIZE < (1<<MAX_CODE_SIZE)) || (GIF_LZW_BUF_SIZE < (6*MAX_CHUNK_SIZE)) || GIF_TRANSIENT_WORK)
 #error "Turbo mode overlays ucLZW across standard usGIFTable/ucGIFPixels/ucLineBuf; set GIF_DISABLE_TURBO=1 when using LowMem dictionary, smaller buffers, or transient work buffers."
 #endif
 
-// Optional cooperative incremental frame decoding API (adds ~20 bytes to GIFIMAGE)
 #ifndef GIF_ENABLE_COOPERATIVE
+#ifdef GIF_PROFILE_COOPERATIVE
+#define GIF_ENABLE_COOPERATIVE 1
+#else
 #define GIF_ENABLE_COOPERATIVE 0
+#endif
 #endif
 
 // Cooperative decode status codes
@@ -385,6 +317,20 @@ typedef void * (GIF_OPEN_CALLBACK)(const char *szFilename, int32_t *pFileSize);
 typedef void (GIF_CLOSE_CALLBACK)(void *pHandle);
 typedef void * (GIF_ALLOC_CALLBACK)(uint32_t iSize);
 typedef void (GIF_FREE_CALLBACK)(void *buffer);
+typedef struct gif_lzw_state_tag {
+    uint32_t ulBits;
+    uint16_t oldcode;
+    uint16_t nextcode;
+    uint16_t nextlim;
+    uint16_t sMask;
+    uint16_t cc;
+    uint16_t eoi;
+    uint8_t codesize;
+    uint8_t ucBitCount;
+    uint8_t state;
+    uint8_t firstChar;
+} GIFLZWState;
+
 //
 // our private structure to hold a GIF image decode state
 //
@@ -478,10 +424,7 @@ typedef struct gif_image_tag
 #endif // GIF_TRANSIENT_WORK
     uint8_t *pLineBufAligned;
 #if GIF_ENABLE_COOPERATIVE
-    // Compact incremental LZW state (~20 bytes) preserved across decodeStep()/decodeLines()
-    uint32_t ulCoopBits;
-    uint16_t usCoopOldCode, usCoopNextCode, usCoopNextLim, usCoopMask, usCoopCC, usCoopEOI;
-    uint8_t ucCoopCodeSize, ucCoopBitCount, ucCoopState, ucCoopFirstChar;
+    GIFLZWState coop;
 #endif
 } GIFIMAGE;
 
